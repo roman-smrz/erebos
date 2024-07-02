@@ -228,25 +228,53 @@ test ChatroomMessages:
 
 	with p2:
 		send  "chatroom-message-send $room1_p2 msg_r1_4"
+		send  "chatroom-message-send $room1_p2 msg_r1_5"
+		send  "chatroom-message-send $room1_p2 msg_r1_6"
 		expect /chatroom-message-new $room1_p2 room first_room from Owner2 text msg_r1_4/
+		expect /chatroom-message-new $room1_p2 room first_room from Owner2 text msg_r1_5/
+		expect /chatroom-message-new $room1_p2 room first_room from Owner2 text msg_r1_6/
 
 		send  "chatroom-message-send $room2_p2 msg_r2_4"
+		send  "chatroom-message-send $room2_p2 msg_r2_5"
+		send  "chatroom-message-send $room2_p2 msg_r2_6"
 		expect /chatroom-message-new $room2_p2 room second_room from Owner2 text msg_r2_4/
+		expect /chatroom-message-new $room2_p2 room second_room from Owner2 text msg_r2_5/
+		expect /chatroom-message-new $room2_p2 room second_room from Owner2 text msg_r2_6/
 
 		send  "chatroom-message-send $room3_p2 msg_r3_4"
+		send  "chatroom-message-send $room3_p2 msg_r3_5"
+		send  "chatroom-message-send $room3_p2 msg_r3_6"
 		expect /chatroom-message-new $room3_p2 room third_room from Owner2 text msg_r3_4/
+		expect /chatroom-message-new $room3_p2 room third_room from Owner2 text msg_r3_5/
+		expect /chatroom-message-new $room3_p2 room third_room from Owner2 text msg_r3_6/
 
 	with p1:
 		local:
 			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
 			guard (room == "second_room")
 			guard (message == "msg_r2_4")
+		local:
+			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
+			guard (room == "second_room")
+			guard (message == "msg_r2_5")
+		local:
+			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
+			guard (room == "second_room")
+			guard (message == "msg_r2_6")
 
 	with p3:
 		local:
 			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
 			guard (room == "third_room")
 			guard (message == "msg_r3_4")
+		local:
+			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
+			guard (room == "third_room")
+			guard (message == "msg_r3_5")
+		local:
+			expect /chatroom-message-new [a-z0-9#]+ room ([a-z_]+) from Owner2 text ([a-z0-9_]+)/ capture room, message
+			guard (room == "third_room")
+			guard (message == "msg_r3_6")
 
 
 test ChatroomSubscribedBeforeStart:
