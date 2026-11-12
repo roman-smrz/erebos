@@ -65,6 +65,7 @@ data DiscoveryAddress
     | DiscoveryICE
     | DiscoveryTunnel
     | DiscoveryOther Text
+    deriving (Eq)
 
 data DiscoveryVia = DiscoveryVia
     { viaIdentity :: RefDigest
@@ -246,7 +247,7 @@ viaFromPeer attrs peer DiscoveryPeer {..}
         getPeerIdentity dpeer >>= \case
             PeerIdentityFull pid -> do
                 offerTunnel <- offerTunnelBetween attrs peer dpeer
-                let viaAddress = (if offerTunnel then (++ [ DiscoveryTunnel ]) else id) dpAddress
+                let viaAddress = (if offerTunnel then (++ [ DiscoveryTunnel ]) else id) $ filter (/= DiscoveryTunnel) dpAddress
                 let viaIdentity = refDigest $ storedRef $ idData pid
                 return $ if null viaAddress then Nothing
                                             else Just DiscoveryVia {..}
@@ -324,9 +325,10 @@ instance Service DiscoveryService where
             paddrs <- getPeerAddresses peer
 
             let matchedAddrs = flip filter addrs $ \case
-                    DiscoveryICE -> True
                     DiscoveryIP ipaddr port ->
                         DatagramAddress (inetToSockAddr ( ipaddr, port )) `elem` paddrs
+                    DiscoveryICE -> True
+                    DiscoveryTunnel -> True
                     _ -> False
                 localhostPort = getLocalhostPortFromPeerAddresses paddrs
 
@@ -381,7 +383,7 @@ instance Service DiscoveryService where
                                                       -> return [ DiscoveryLocalhost port ]
                                                   _ -> return []
                                               _ -> return []
-                                        , return matchedAddrs
+                                        , return $ filter (/= DiscoveryTunnel) matchedAddrs
                                         , offerTunnelBetween attrs peer sp >>= return . \case
                                             True  -> [ DiscoveryTunnel ]
                                             False -> []
@@ -440,7 +442,7 @@ instance Service DiscoveryService where
                             [ case ( dpLocalhost =<< rvDirect rv, getLocalhostPortFromPeerAddresses paddrs ) of
                                 ( Just port, Just _ ) -> return [ DiscoveryLocalhost port ]
                                 _ -> return []
-                            , return $ maybe [] dpAddress $ rvDirect rv
+                            , return $ maybe [] (filter (/= DiscoveryTunnel) . dpAddress) $ rvDirect rv
                             , case direct of
                                 Just dpeer -> offerTunnelBetween attrs peer dpeer >>= return . \case
                                     True  -> [ DiscoveryTunnel ]
@@ -725,6 +727,7 @@ instance Service DiscoveryService where
 #ifdef ENABLE_ICE_SUPPORT
             , return [ DiscoveryICE ]
 #endif
+            , return [ DiscoveryTunnel ]
             ]
 
         pid <- asks svcPeerIdentity
@@ -743,6 +746,7 @@ instance Service DiscoveryService where
         let searchingFor' = searchingFor `S.union` searchForOwner
 
         when (not $ null addrs) $ do
+            debugLog $ "sending self " <> show (map toText addrs)
             sendToPeer peer $ DiscoverySelf addrs Nothing
 
         when (not $ null searchingFor') $ do
