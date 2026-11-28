@@ -292,6 +292,16 @@ forkServerThread server label act = do
     catchAndLogError = handle $ \(e :: SomeException) ->
         atomically $ writeTQueue (serverErrorLog server) $ "server " <> label <> ": " <> show e
 
+forkServerThreadForever :: Server -> String -> IO () -> IO ()
+forkServerThreadForever server label act = do
+    forkServerThread server label $ forever $ handle handler act
+  where
+    handler e
+        | Just ae <- fromException @SomeAsyncException e
+        = throwIO ae
+        | otherwise
+        = atomically $ writeTQueue (serverErrorLog server) $ "server " <> label <> ": " <> show e
+
 
 startServer :: ServerOptions -> Head LocalState -> (String -> IO ()) -> [SomeService] -> IO Server
 startServer serverOptions serverOrigHead logd' serverServices = do
@@ -328,8 +338,8 @@ startServer serverOptions serverOrigHead logd' serverServices = do
         | otherwise -> do
             return $ \_ -> return ()
 
-    forkServerThread server "data-response-worker" $ dataResponseWorker server
-    forkServerThread server "io-action-worker" $ forever $ do
+    forkServerThreadForever server "data-response-worker" $ dataResponseWorker server
+    forkServerThreadForever server "io-action-worker" $ do
         either (atomically . logd . showErebosError) return =<< runExceptT =<<
             atomically (readTQueue serverIOActions)
 
@@ -402,9 +412,11 @@ startServer serverOptions serverOrigHead logd' serverServices = do
             forkServerThread server "sender" $ forever $ do
                 ( paddr, msg ) <- readFlowIO serverRawPath
                 let logAndDropAddress :: SomeException -> IO ()
-                    logAndDropAddress e = do
-                        atomically . logd $ "failed to send packet to " ++ show paddr ++ ": " ++ show e
-                        dropPeerAddress server paddr
+                    logAndDropAddress e
+                        | Just ae <- fromException @SomeAsyncException e = throwIO ae
+                        | otherwise = do
+                            atomically . logd $ "failed to send packet to " ++ show paddr ++ ": " ++ show e
+                            dropPeerAddress server paddr
                 handle logAndDropAddress $ do
                     case paddr of
                         CustomPeerAddress addr -> sendBytesToAddress addr msg
@@ -413,7 +425,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                             _ -> void $ S.sendTo sock msg addr
 #endif
 
-            forkServerThread server "control-handler" $ forever $ do
+            forkServerThreadForever server "control-handler" $ do
                 readFlowIO serverControlFlow >>= \case
                     NewConnection conn mbpid -> do
                         let paddr = connAddress conn
@@ -496,7 +508,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
     forkServerThread server "main-loop" $ loop ()
 #endif
 
-    forkServerThread server "service-handler" $ forever $ do
+    forkServerThreadForever server "service-handler" $ do
         ( peer, paddr, svc, ref, streams ) <- atomically $ readTQueue chanSvc
         case find ((svc ==) . someServiceID) serverServices of
             Just service@(SomeService (_ :: Proxy s) attr) -> do
@@ -530,7 +542,7 @@ stopServer server@Server {..} = do
 #endif
 
 dataResponseWorker :: Server -> IO ()
-dataResponseWorker server = forever $ do
+dataResponseWorker server = do
     (peer, npref) <- atomically (readTQueue $ serverDataResponse server)
 
     wait <- atomically $ takeTMVar (peerWaitingRefs peer)
