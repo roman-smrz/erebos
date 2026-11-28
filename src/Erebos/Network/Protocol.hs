@@ -560,7 +560,11 @@ erebosNetworkProtocol initialIdentity gLog gTestLog gDataFlow gControlFlow = do
     race_ signalTimeouts $ forever $ do
         io <- atomically $ do
             passUpIncoming gs <|> processIncoming gs <|> processOutgoing gs
-        catch io $ \(e :: SomeException) -> atomically $ gLog $ "exception during network protocol handling: " <> show e
+        catch io $ \(e :: SomeException) -> if
+            | Just ae <- fromException @SomeAsyncException e
+            -> throwIO ae
+            | otherwise
+            -> atomically $ gLog $ "exception during network protocol handling: " <> show e
 
 
 getConnection :: ProtocolAddressType addr => GlobalState addr -> addr -> STM (Connection addr)
