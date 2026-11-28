@@ -1083,11 +1083,12 @@ sendToPeerWith :: forall s m e. (Service s, MonadIO m, MonadError e m, FromErebo
 sendToPeerWith peer fobj = do
     let sproxy = Proxy @s
         sid = serviceID sproxy
-    res <- liftIO $ do
+    res <- liftIO $ mask $ \restore -> do
         svcs <- atomically $ takeTMVar (peerServiceState peer)
-        (svcs', res) <- runExceptT (fobj $ fromMaybe (emptyServiceState sproxy) $ fromServiceState sproxy =<< M.lookup sid svcs) >>= \case
-            Right (obj, s') -> return $ (M.insert sid (SomeServiceState sproxy s') svcs, Right obj)
-            Left err -> return $ (svcs, Left err)
+        ( svcs', res ) <- (`onException` atomically (putTMVar (peerServiceState peer) svcs)) $ restore $ do
+            runExceptT (fobj $ fromMaybe (emptyServiceState sproxy) $ fromServiceState sproxy =<< M.lookup sid svcs) >>= \case
+                Right ( obj, s' ) -> return ( M.insert sid (SomeServiceState sproxy s') svcs, Right obj )
+                Left err -> return $ ( svcs, Left err )
         atomically $ putTMVar (peerServiceState peer) svcs'
         return res
 
@@ -1110,17 +1111,12 @@ runPeerService peer handler = do
 
 runPeerServiceOn :: forall s m. (Service s, MonadIO m) => Maybe ( SomeService, ServiceAttributes s ) -> [ RawStreamReader ] -> PeerAddress -> Peer -> ServiceHandler s () -> m ()
 runPeerServiceOn mbservice newStreams paddr peer handler = liftIO $ do
-    let server = peerServer peer
-        proxy = Proxy @s
+    let proxy = Proxy @s
         svc = serviceID proxy
-        logd = writeTQueue (serverErrorLog server)
     case mbservice `mplus` lookupService proxy (serverServices server) of
         Just (service, attr) ->
             atomically (readTVar (peerIdentityVar peer)) >>= \case
-                PeerIdentityFull peerId -> do
-                    (global, svcs) <- atomically $ (,)
-                        <$> takeTMVar (serverServiceStates server)
-                        <*> takeTMVar (peerServiceState peer)
+                PeerIdentityFull peerId -> withServiceStates $ \( global, svcs ) -> do
                     case (fromMaybe (someServiceEmptyState service) $ M.lookup svc svcs,
                             fromMaybe (someServiceEmptyGlobalState service) $ M.lookup svc global) of
                         ((SomeServiceState (_ :: Proxy ps) ps),
@@ -1137,27 +1133,44 @@ runPeerServiceOn mbservice newStreams paddr peer handler = liftIO $ do
                                     , svcPrintOp = atomically . logd
                                     , svcNewStreams = newStreams
                                     }
-                            modifyMVar_ (serverCurrentHead server) $ \ph -> do
+                            modifyMVar (serverCurrentHead server) $ \ph -> do
                                 reloadHead ph >>= \case
                                     Nothing -> atomically $ do
                                         logd $ "current head deleted"
-                                        putTMVar (peerServiceState peer) svcs
-                                        putTMVar (serverServiceStates server) global
-                                        return ph
+                                        return ( ph, ( global, svcs ) )
                                     Just h -> do
                                         ( rsp, ( s', gs', h' ) ) <- runServiceHandler h inp ps gs handler
                                         moveKeys (peerStorage peer) (serverStorage server)
                                         when (not (null rsp)) $ do
                                             sendToPeerList peer rsp
-                                        atomically $ do
-                                            putTMVar (peerServiceState peer) $ M.insert svc (SomeServiceState proxy s') svcs
-                                            putTMVar (serverServiceStates server) $ M.insert svc (SomeServiceGlobalState proxy gs') global
-                                        return h'
+                                        return ( h',
+                                            ( M.insert svc (SomeServiceGlobalState proxy gs') global
+                                            , M.insert svc (SomeServiceState proxy s') svcs
+                                            ) )
                 _ -> do
                     atomically $ logd $ "can't run service " <> show (toUUID svc) <> " handler on peer with incomplete identity " ++ show paddr
 
         _ -> atomically $ do
             logd $ "unhandled service '" ++ show (toUUID svc) ++ "'"
+
+  where
+    server = peerServer peer
+    logd = writeTQueue (serverErrorLog server)
+
+    takeServiceStates = do
+        atomically $ (,)
+            <$> takeTMVar (serverServiceStates server)
+            <*> takeTMVar (peerServiceState peer)
+
+    putServiceStates ( global, svcs ) = do
+        atomically $ do
+            putTMVar (peerServiceState peer) svcs
+            putTMVar (serverServiceStates server) global
+
+    withServiceStates act = mask $ \restore -> do
+        states <- takeServiceStates
+        states' <- restore (act states) `onException` putServiceStates states
+        putServiceStates states'
 
 modifyServiceGlobalState
     :: forall s a m e proxy. (Service s, MonadIO m, MonadError e m, FromErebosError e)
