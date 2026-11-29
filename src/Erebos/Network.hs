@@ -543,34 +543,49 @@ stopServer server@Server {..} = do
 
 dataResponseWorker :: Server -> IO ()
 dataResponseWorker server = do
-    (peer, npref) <- atomically (readTQueue $ serverDataResponse server)
+    ( peer, npref ) <- atomically (readTQueue $ serverDataResponse server)
+    mask $ \restore -> do
+        wait <- atomically $ takeTMVar (peerWaitingRefs peer)
+        let putBack = atomically . putTMVar (peerWaitingRefs peer)
 
-    wait <- atomically $ takeTMVar (peerWaitingRefs peer)
-    list <- forM wait $ \wr@WaitingRef { wrefStatus = tvar } ->
-        atomically (readTVar tvar) >>= \case
-            Left ds -> case maybe id (filter . (/=) . refDigest) npref $ ds of
-                [] -> copyRef (wrefStorage wr) (wrefPartial wr) >>= \case
-                          Right ref -> do
-                              atomically (writeTVar tvar $ Right $ DataRequestFulfilled ref)
-                              forkServerThread server "request-fulfilled" $ runExceptT (wrefAction wr $ DataRequestFulfilled ref) >>= \case
-                                  Left err -> atomically $ writeTQueue (serverErrorLog server) (showErebosError err)
-                                  Right () -> return ()
+        list <- (`onException` putBack wait) $ restore $ do
+            forM wait $ \wr@WaitingRef {..} -> do
+                let handler e
+                        | Just ae <- fromException @SomeAsyncException e
+                        = throwIO ae
+                        | otherwise
+                        = do
+                            atomically $ writeTQueue (serverErrorLog server) $
+                                "data response " <> maybe "noref" (show . refDigest) npref <>
+                                " for " <> (show $ wrDigest wr) <> ": " <> show e
+                            return ( Nothing, [] )
 
-                              return (Nothing, [])
-                          Left dgst -> do
-                              atomically (writeTVar tvar $ Left [dgst])
-                              return (Just wr, [dgst])
-                ds' -> do
-                    atomically (writeTVar tvar $ Left ds')
-                    return (Just wr, [])
-            Right _ -> return (Nothing, [])
-    atomically $ putTMVar (peerWaitingRefs peer) $ catMaybes $ map fst list
+                handle handler $ do
+                    atomically (readTVar wrefStatus) >>= \case
+                        Left ds -> case maybe id (filter . (/=) . refDigest) npref $ ds of
+                            [] -> copyRef wrefStorage wrefPartial >>= \case
+                                Right ref -> do
+                                    atomically (writeTVar wrefStatus $ Right $ DataRequestFulfilled ref)
+                                    forkServerThread server "request-fulfilled" $ runExceptT (wrefAction $ DataRequestFulfilled ref) >>= \case
+                                        Left err -> atomically $ writeTQueue (serverErrorLog server) (showErebosError err)
+                                        Right () -> return ()
 
-    let reqs = concat $ map snd list
-    when (not $ null reqs) $ do
-        let packet = TransportPacket (TransportHeader $ map DataRequest reqs) []
-            ackedBy = concat [[ Rejected r, DataResponse r ] | r <- reqs ]
-        atomically $ sendToPeerPlain peer ackedBy packet
+                                    return ( Nothing, [] )
+                                Left dgst -> do
+                                    atomically (writeTVar wrefStatus $ Left [ dgst ])
+                                    return ( Just wr, [ dgst ] )
+                            ds' -> do
+                                atomically (writeTVar wrefStatus $ Left ds')
+                                return ( Just wr, [] )
+                        Right _ -> return ( Nothing, [] )
+
+        putBack $ catMaybes $ map fst list
+
+        let reqs = concat $ map snd list
+        when (not $ null reqs) $ do
+            let packet = TransportPacket (TransportHeader $ map DataRequest reqs) []
+                ackedBy = concat [ [ Rejected r, DataResponse r ] | r <- reqs ]
+            atomically $ sendToPeerPlain peer ackedBy packet
 
 
 newtype PacketHandler a = PacketHandler { unPacketHandler :: StateT PacketHandlerState (ExceptT String STM) a }
