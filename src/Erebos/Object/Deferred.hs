@@ -77,6 +77,7 @@ deferredLoad Deferred {..} = liftIO $ do
                             | checkSize ref -> putMVar mvar $ DeferredLoaded $ wrappedLoad ref
                             | otherwise -> putMVar mvar DeferredInvalid
                         DataRequestRejected -> putMVar mvar DeferredFailed
+                        DataRequestFailed -> putMVar mvar DeferredFailed
                         DataRequestBrokenBound -> putMVar mvar DeferredInvalid
 
                 Nothing -> putMVar mvar DeferredFailed

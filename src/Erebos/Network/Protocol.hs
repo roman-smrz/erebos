@@ -476,6 +476,7 @@ data WaitingRef = WaitingRef
 data DataRequestResult
     = DataRequestFulfilled Ref
     | DataRequestRejected
+    | DataRequestFailed
     | DataRequestBrokenBound
 
 type WaitingRefCallback = ExceptT ErebosError IO ()

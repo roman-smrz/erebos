@@ -115,7 +115,7 @@ data Server = Server
 #endif
     , serverRawPath :: SymFlow (PeerAddress, BC.ByteString)
     , serverControlFlow :: Flow (ControlMessage PeerAddress) (ControlRequest PeerAddress)
-    , serverDataResponse :: TQueue (Peer, Maybe PartialRef)
+    , serverDataResponse :: TQueue ( Peer, ReceivedDataResponse )
     , serverIOActions :: TQueue (ExceptT ErebosError IO ())
     , serverServices :: [SomeService]
     , serverServiceStates :: TMVar (M.Map ServiceID SomeServiceGlobalState)
@@ -269,6 +269,11 @@ lookupNewStreams (_ : rest) = lookupNewStreams rest
 lookupNewStreams [] = []
 
 
+data ReceivedDataResponse
+    = AddedWaitingRef
+    | ReceivedDataResponse PartialRef
+    | ReceivedRejected RefDigest
+
 newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler WaitingRef
 newWaitingRef dgst act = do
     peer@Peer {..} <- gets phPeer
@@ -276,8 +281,21 @@ newWaitingRef dgst act = do
         cb _                          = return ()
     wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) maxBound cb <$> liftSTM (newTVar (Left []))
     modifyTMVarP peerWaitingRefs (wref:)
-    liftSTM $ writeTQueue (serverDataResponse $ peerServer peer) (peer, Nothing)
+    liftSTM $ writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef )
     return wref
+
+completeDataRequest :: Server -> WaitingRef -> DataRequestResult -> IO ()
+completeDataRequest server WaitingRef {..} result = do
+    join $ atomically $ do
+        readTVar wrefStatus >>= \case
+            Left _ -> do
+                writeTVar wrefStatus $ Right result
+                return $ forkServerThread server "request-fulfilled" $ runExceptT (wrefAction result) >>= \case
+                    Left err -> atomically $ writeTQueue (serverErrorLog server) (showErebosError err)
+                    Right () -> return ()
+            Right _ -> do
+                -- callback already called
+                return $ return ()
 
 
 forkServerThread :: Server -> String -> IO () -> IO ()
@@ -555,21 +573,20 @@ dataResponseWorker server = do
                         = throwIO ae
                         | otherwise
                         = do
+                            let spref = case npref of
+                                    AddedWaitingRef -> "added"
+                                    ReceivedDataResponse pref -> "received " <> show (refDigest pref)
+                                    ReceivedRejected dgst -> "rejected " <> show dgst
                             atomically $ writeTQueue (serverErrorLog server) $
-                                "data response " <> maybe "noref" (show . refDigest) npref <>
-                                " for " <> (show $ wrDigest wr) <> ": " <> show e
+                                "data response " <> spref <> " for " <> (show $ wrDigest wr) <> ": " <> show e
+                            completeDataRequest server wr DataRequestFailed
                             return ( Nothing, [] )
 
-                handle handler $ do
-                    atomically (readTVar wrefStatus) >>= \case
-                        Left ds -> case maybe id (filter . (/=) . refDigest) npref $ ds of
+                let tryCopy pfilter = atomically (readTVar wrefStatus) >>= \case
+                        Left ds -> case pfilter ds of
                             [] -> copyRef wrefStorage wrefPartial >>= \case
                                 Right ref -> do
-                                    atomically (writeTVar wrefStatus $ Right $ DataRequestFulfilled ref)
-                                    forkServerThread server "request-fulfilled" $ runExceptT (wrefAction $ DataRequestFulfilled ref) >>= \case
-                                        Left err -> atomically $ writeTQueue (serverErrorLog server) (showErebosError err)
-                                        Right () -> return ()
-
+                                    completeDataRequest server wr $ DataRequestFulfilled ref
                                     return ( Nothing, [] )
                                 Left dgst -> do
                                     atomically (writeTVar wrefStatus $ Left [ dgst ])
@@ -578,6 +595,21 @@ dataResponseWorker server = do
                                 atomically (writeTVar wrefStatus $ Left ds')
                                 return ( Just wr, [] )
                         Right _ -> return ( Nothing, [] )
+
+                handle handler $ do
+                    case npref of
+                        AddedWaitingRef -> tryCopy id
+                        ReceivedDataResponse pref -> tryCopy (filter $ (refDigest pref /=))
+                        ReceivedRejected dgst -> do
+                            atomically (readTVar wrefStatus) >>= \case
+                                Left ds
+                                    | dgst `elem` ds -> do
+                                        completeDataRequest server wr DataRequestRejected
+                                        return ( Nothing, [] )
+                                    | otherwise -> do
+                                        return ( Just wr, [] )
+                                Right _ -> do
+                                    return ( Nothing, [] )
 
         putBack $ catMaybes $ map fst list
 
@@ -708,25 +740,34 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 , peerRequest < dgst
                 -> return () -- Our request was rejected due to lower priority
 
-                | otherwise -> logd $ "rejected by peer: " ++ show dgst
+                | otherwise -> do
+                    logd $ "rejected by peer: " ++ show dgst
+                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected dgst )
 
             DataRequest dgst
                 | secure || dgst `elem` plaintextRefs -> do
-                    Right mref <- liftSTM $ unsafeIOToSTM $
-                        copyRef (peerStorage peer) $
-                        partialRefFromDigest (peerInStorage peer) dgst
-                    addHeader $ DataResponse dgst
-                    addAckedBy [ Acknowledged dgst, Rejected dgst ]
-
                     -- Plaintext request may indicate the peer has restarted/changed or
                     -- otherwise lost the channel, so keep the reply plaintext as well.
                     when (not secure) keepPlaintextReply
 
-                    -- TODO: MTU
-                    when (secure && BL.length (lazyLoadBytes mref) > 500)
-                        sendBodyAsStream
+                    emref <- liftSTM $ unsafeIOToSTM $
+                        copyRef (peerStorage peer) $
+                        partialRefFromDigest (peerInStorage peer) dgst
+                    case emref of
+                        Right mref -> do
+                            addHeader $ DataResponse dgst
+                            addAckedBy [ Acknowledged dgst, Rejected dgst ]
 
-                    addBody $ mref
+                            -- TODO: MTU
+                            when (secure && BL.length (lazyLoadBytes mref) > 500)
+                                sendBodyAsStream
+
+                            addBody $ mref
+
+                        Left ds -> do
+                            logd $ "missing objects " <> show ds <> " for data request " ++ show dgst
+                            addHeader $ Rejected dgst
+
                 | otherwise -> do
                     logd $ "unauthorized data request for " ++ show dgst
                     addHeader $ Rejected dgst
@@ -735,7 +776,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 | Just pref <- find ((==dgst) . refDigest) prefs -> do
                     when (not secure) $ do
                         addHeader $ Acknowledged dgst
-                    liftSTM $ writeTQueue (serverDataResponse server) (peer, Just pref)
+                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse pref )
 
                 | streamNumber : _ <- lookupNewStreams headers -> do
                     streamReader <- acceptStream streamNumber
@@ -746,7 +787,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                             Right objs -> do
                                 forM_ objs $ \obj -> do
                                     pref <- storeObject (peerInStorage peer) obj
-                                    atomically $ writeTQueue (serverDataResponse server) (peer, Just pref)
+                                    atomically $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse pref )
 
                 | otherwise -> throwError $ "mismatched data response " ++ show dgst
 
@@ -1214,7 +1255,7 @@ requestDataFromPeer peer@Peer {..} dgst bound callback = do
     liftIO $ atomically $ do
         wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) bound callback <$> newTVar (Left [])
         putTMVar peerWaitingRefs . (wref :) =<< takeTMVar peerWaitingRefs
-        writeTQueue (serverDataResponse peerServer_) ( peer, Nothing )
+        writeTQueue (serverDataResponse peerServer_) ( peer, AddedWaitingRef )
 
 
 #ifdef ENABLE_SOCKETS
