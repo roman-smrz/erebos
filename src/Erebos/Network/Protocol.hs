@@ -83,6 +83,11 @@ protocolVersions = [protocolVersion]
 keepAliveInternal :: TimeSpec
 keepAliveInternal = fromNanoSecs $ 30 * 10^(9 :: Int)
 
+initialRetransmitTimeout, minRetransmitTimeout, maxRetransmitTimeout :: TimeSpec
+initialRetransmitTimeout = fromNanoSecs $   1 {- s-} * 10^(9 :: Int)
+minRetransmitTimeout     = fromNanoSecs $ 400 {-ms-} * 10^(6 :: Int)
+maxRetransmitTimeout     = fromNanoSecs $  60 {- s-} * 10^(9 :: Int)
+
 
 data TransportPacket a = TransportPacket TransportHeader [a]
 
@@ -231,21 +236,25 @@ data Connection addr = Connection
     { cGlobalState :: GlobalState addr
     , cAddress :: addr
     , cDataUp :: Flow
-        (Maybe (Bool, TransportPacket PartialObject))
-        (SecurityRequirement, TransportPacket Ref, [TransportHeaderItem])
+        (Maybe ( Bool, TransportPacket PartialObject ))
+        ( SecurityRequirement, TransportPacket Ref, [ TransportHeaderItem ] )
     , cDataInternal :: Flow
-        (SecurityRequirement, TransportPacket Ref, [TransportHeaderItem])
-        (Maybe (Bool, TransportPacket PartialObject))
+        ( SecurityRequirement, TransportPacket Ref, [ TransportHeaderItem ] )
+        (Maybe ( Bool, TransportPacket PartialObject ))
     , cChannel :: TVar ChannelState
     , cCookie :: TVar (Maybe Cookie)
-    , cSecureOutQueue :: TQueue (SecurityRequirement, TransportPacket Ref, [TransportHeaderItem])
+    , cSecureOutQueue :: TQueue ( SecurityRequirement, TransportPacket Ref, [ TransportHeaderItem ] )
     , cMaxInFlightPackets :: TVar Int
     , cReservedPackets :: TVar Int
-    , cSentPackets :: TVar [SentPacket]
-    , cToAcknowledge :: TVar [Integer]
+    , cSentPackets :: TVar [ SentPacket ]
+    , cToAcknowledge :: TVar [ Integer ]
+    , cRetransmitTimer :: TVar (Maybe TimeSpec)
+    , cRetransmitTimeout :: TVar TimeSpec
+    , cMeasuringRtt :: TVar Bool
+    , cRoundTripTime :: TVar (Maybe RoundTripTime)
     , cNextKeepAlive :: TVar (Maybe TimeSpec)
-    , cInStreams :: TVar [(Word8, Stream)]
-    , cOutStreams :: TVar [(Word8, Stream)]
+    , cInStreams :: TVar [ ( Word8, Stream ) ]
+    , cOutStreams :: TVar [ ( Word8, Stream ) ]
     , cIsReliable :: Bool
     }
 
@@ -284,6 +293,35 @@ connClose conn@Connection {..} = do
             writeFlow cDataInternal Nothing
             streams <- readTVar cInStreams
             forM_ streams $ \( _, s ) -> writeFlow (sFlowIn s) (StreamClosed 0)
+
+
+-- Round-trip time estimation, as described in RFC 9260.
+data RoundTripTime = RoundTripTime
+    { rttSmoothed :: TimeSpec -- SRTT
+    , rttVariance :: TimeSpec -- RTTVAR
+    }
+
+updateRoundTripTime :: Connection addr -> TimeSpec -> STM ()
+updateRoundTripTime Connection {..} sample = do
+    rtt@RoundTripTime {..} <- readTVar cRoundTripTime >>= return . \case
+        Nothing -> RoundTripTime
+            { rttSmoothed = sample
+            , rttVariance = sample `divTimeSpec` 2
+            }
+        Just RoundTripTime {..} -> RoundTripTime
+            -- RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'|, beta = 1/4
+            { rttVariance = (3 * rttVariance + abs (rttSmoothed - sample)) `divTimeSpec` 4
+            -- SRTT <- (1 - alpha) * SRTT + alpha * R', alpha = 1/8
+            , rttSmoothed = (7 * rttSmoothed + sample) `divTimeSpec` 8
+            }
+    writeTVar cRoundTripTime $ Just rtt
+    writeTVar cMeasuringRtt False
+    writeTVar cRetransmitTimeout $
+        -- RTO <- SRTT + max (G, K * RTTVAR), K = 4; clock granularity G is negligible
+        max minRetransmitTimeout $ min maxRetransmitTimeout $ rttSmoothed + 4 * rttVariance
+  where
+    divTimeSpec t d = fromNanoSecs $ toNanoSecs t `div` d
+
 
 connAddWriteStream :: Connection addr -> STM (Either String (TransportHeaderItem, RawStreamWriter, IO ()))
 connAddWriteStream conn@Connection {..} = do
@@ -503,6 +541,8 @@ data ReservedToSend = ReservedToSend
 
 data SentPacket = SentPacket
     { spTime :: TimeSpec
+    , spMeasureRtt :: Bool
+    , spResend :: Bool
     , spRetryCount :: Int
     , spAckedBy :: Maybe (TransportHeaderItem -> Bool)
     , spOnAck :: IO ()
@@ -590,6 +630,10 @@ newConnection cGlobalState@GlobalState {..} addr = do
     cReservedPackets <- newTVar 0
     cSentPackets <- newTVar []
     cToAcknowledge <- newTVar []
+    cRetransmitTimer <- newTVar Nothing
+    cRetransmitTimeout <- newTVar initialRetransmitTimeout
+    cMeasuringRtt <- newTVar False
+    cRoundTripTime <- newTVar Nothing
     cNextKeepAlive <- newTVar Nothing
     cInStreams <- newTVar []
     cOutStreams <- newTVar []
@@ -669,7 +713,7 @@ processIncoming gs@GlobalState {..} = do
                                 Just up -> putTMVar gNextUp (conn, (secure, up))
                                 Nothing -> return ()
                             updateKeepAlive conn now
-                            processAcknowledgements gs conn items
+                            processAcknowledgements gs conn now items
                         ioAfter
                     Nothing -> return ()
 
@@ -838,7 +882,7 @@ reservePacket :: Connection addr -> STM ReservedToSend
 reservePacket conn@Connection {..} = do
     maxPackets <- readTVar cMaxInFlightPackets
     reserved <- readTVar cReservedPackets
-    sent <- length <$> readTVar cSentPackets
+    sent <- length . filter (not . spResend) <$> readTVar cSentPackets
 
     when (sent + reserved >= maxPackets) $ do
         retry
@@ -854,18 +898,36 @@ resendBytes conn@Connection {..} reserved sp = do
         when (isJust reserved) $ do
             modifyTVar' cReservedPackets (subtract 1)
 
+        when (spMeasureRtt sp) $ do
+            writeTVar cMeasuringRtt False
+
         when (isJust $ spAckedBy sp) $ do
+            measureRtt <- readTVar cMeasuringRtt >>= \case
+                False | spRetryCount sp < 0 -> do
+                    writeTVar cMeasuringRtt True
+                    return True
+                _ -> return False
             modifyTVar' cSentPackets $ (:) sp
                 { spTime = now
+                , spMeasureRtt = measureRtt
+                , spResend = False
                 , spRetryCount = spRetryCount sp + 1
                 }
-        writeFlow gDataFlow (cAddress, spData sp)
+            readTVar cRetransmitTimer >>= \case
+                Just _ -> return ()
+                Nothing -> do
+                    rto <- readTVar cRetransmitTimeout
+                    writeTVar cRetransmitTimer $ Just $ now + rto
+
+        writeFlow gDataFlow ( cAddress, spData sp )
         updateKeepAlive conn now
 
 sendBytes :: Connection addr -> Maybe ReservedToSend -> ByteString -> IO ()
 sendBytes conn reserved bs = resendBytes conn reserved
     SentPacket
         { spTime = undefined
+        , spMeasureRtt = False
+        , spResend = False
         , spRetryCount = -1
         , spAckedBy = rsAckedBy =<< reserved
         , spOnAck = maybe (return ()) rsOnAck reserved
@@ -964,21 +1026,41 @@ processOutgoing gs@GlobalState {..} = do
                else retry
 
     let retransmitPacket :: Connection addr -> STM (IO ())
-        retransmitPacket conn@Connection {..} = do
+        retransmitPacket conn =
+            retransmitOnTimeout conn <|> retransmitFromQueue conn
+
+        retransmitOnTimeout conn@Connection {..} = do
             now <- readTVar gNowVar
-            (sp, rest) <- readTVar cSentPackets >>= \case
-                sps@(_:_) -> return (last sps, init sps)
-                _         -> retry
-            let nextTry = spTime sp + fromNanoSecs 1000000000
-            if | now < nextTry -> do
-                    waitUntil now nextTry
-                    return $ return ()
-               | spRetryCount sp < 2 -> do
-                    reserved <- reservePacket conn
-                    writeTVar cSentPackets rest
-                    return $ resendBytes conn (Just reserved) sp
-               | otherwise -> do
-                    return $ spOnFail sp
+            retransmitTime <- maybe retry return =<< readTVar cRetransmitTimer
+
+            if now < retransmitTime
+              then do
+                waitUntil now retransmitTime
+                return $ return ()
+              else do
+                ( sp, rest ) <- readTVar cSentPackets >>= \case
+                    sps@(_ : _) -> return ( last sps, init sps )
+                    _           -> retry
+
+                writeTVar cRetransmitTimer Nothing
+                modifyTVar' cRetransmitTimeout $ min maxRetransmitTimeout . (2 *)
+
+                if | spRetryCount sp < 2 -> do
+                        writeTVar cSentPackets $ map (\p -> p { spResend = True }) rest
+                        return $ resendBytes conn Nothing sp
+                   | otherwise -> do
+                        return $ spOnFail sp
+
+        retransmitFromQueue conn@Connection {..} = do
+            ( sp, rest ) <- readTVar cSentPackets >>= \case
+                sps@(_ : _)
+                    | lsp <- last sps, spResend lsp
+                    -> return ( lsp, init sps )
+                _ -> retry
+
+            writeTVar cSentPackets rest
+            reserved <- reservePacket conn
+            return $ resendBytes conn (Just reserved) sp
 
     let handleControlRequests = readFlow gControlFlow >>= \case
             RequestConnection addr -> do
@@ -1036,8 +1118,22 @@ processOutgoing gs@GlobalState {..} = do
         , map sendKeepAlive conns
         ]
 
-processAcknowledgements :: GlobalState addr -> Connection addr -> [TransportHeaderItem] -> STM (IO ())
-processAcknowledgements GlobalState {} Connection {..} header = do
-    (acked, notAcked) <- partition (\sp -> any (fromJust (spAckedBy sp)) header) <$> readTVar cSentPackets
+processAcknowledgements :: GlobalState addr -> Connection addr -> TimeSpec -> [ TransportHeaderItem ] -> STM (IO ())
+processAcknowledgements GlobalState {} conn@Connection {..} now header = do
+    sps <- readTVar cSentPackets
+    let isAcked sp = any (fromJust (spAckedBy sp)) header
+    let ( acked, notAcked ) = partition isAcked sps
     writeTVar cSentPackets notAcked
+
+    mapM_ (updateRoundTripTime conn) $
+        map ((now -) . spTime) $ filter spMeasureRtt acked
+
+    if | null notAcked -> do
+            writeTVar cRetransmitTimer Nothing
+       | _ : _ <- acked, isAcked (last sps) -> do
+            rto <- readTVar cRetransmitTimeout
+            writeTVar cRetransmitTimer $ Just $ now + rto
+       | otherwise -> do
+            return ()
+
     return $ sequence_ $ map spOnAck acked
