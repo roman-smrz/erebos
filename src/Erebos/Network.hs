@@ -108,18 +108,18 @@ data Server = Server
     , serverOrigHead :: Head LocalState
     , serverCurrentHead :: MVar (Head LocalState)
     , serverIdentity_ :: MVar UnifiedIdentity
-    , serverThreads :: MVar [ThreadId]
+    , serverThreads :: MVar [ ThreadId ]
 #ifdef ENABLE_SOCKETS
     , serverSocket :: MVar Socket
     , serverSocketClosed :: MVar ()
 #endif
-    , serverRawPath :: SymFlow (PeerAddress, BC.ByteString)
+    , serverRawPath :: SymFlow ( PeerAddress, BC.ByteString )
     , serverControlFlow :: Flow (ControlMessage PeerAddress) (ControlRequest PeerAddress)
     , serverDataResponse :: TQueue ( Peer, ReceivedDataResponse )
     , serverIOActions :: TQueue (ExceptT ErebosError IO ())
-    , serverServices :: [SomeService]
+    , serverServices :: [ SomeService ]
     , serverServiceStates :: TMVar (M.Map ServiceID SomeServiceGlobalState)
-    , serverPeers :: MVar (Map PeerAddress Peer)
+    , serverPeers :: TVar (Map PeerAddress Peer)
     , serverChanPeer :: TChan Peer
     , serverErrorLog :: TQueue String
     }
@@ -127,8 +127,8 @@ data Server = Server
 serverIdentity :: Server -> IO UnifiedIdentity
 serverIdentity = readMVar . serverIdentity_
 
-getCurrentPeerList :: Server -> IO [Peer]
-getCurrentPeerList = fmap M.elems . readMVar . serverPeers
+getCurrentPeerList :: Server -> IO [ Peer ]
+getCurrentPeerList = fmap M.elems . atomically . readTVar . serverPeers
 
 getNextPeerChange :: Server -> IO Peer
 getNextPeerChange = atomically . readTChan . serverChanPeer
@@ -336,7 +336,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
     serverDataResponse <- newTQueueIO
     serverIOActions <- newTQueueIO
     serverServiceStates <- newTMVarIO M.empty
-    serverPeers <- newMVar M.empty
+    serverPeers <- newTVarIO M.empty
     serverChanPeer <- newTChanIO
     serverErrorLog <- newTQueueIO
     let server = Server {..}
@@ -381,7 +381,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                         hitems = map AnnounceUpdate updateRefs
                         packet = TransportPacket (TransportHeader $  hitems) []
 
-                    ps <- readMVar serverPeers
+                    ps <- atomically $ readTVar serverPeers
                     forM_ ps $ \peer -> atomically $ do
                         ((,) <$> readTVar (peerIdentityVar peer) <*> getPeerChannel peer) >>= \case
                             (PeerIdentityFull _, ChannelEstablished _) ->
@@ -400,18 +400,20 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                 forM_ (serviceStorageWatchers service) $ \case
                     SomeStorageWatcher sel act -> do
                         watchHeadWith serverOrigHead (sel . headStoredObject) $ \_ -> do
-                            withMVar serverPeers $ mapM_ $ \peer -> atomically $ do
-                                readTVar (peerIdentityVar peer) >>= \case
-                                    PeerIdentityFull _ -> writeTQueue serverIOActions $ do
-                                        runPeerService peer $ act . sel =<< svcGetLocal
-                                    _ -> return ()
+                            atomically $ do
+                                readTVar serverPeers >>= \ps -> forM_ ps $ \peer -> do
+                                    readTVar (peerIdentityVar peer) >>= \case
+                                        PeerIdentityFull _ -> writeTQueue serverIOActions $ do
+                                            runPeerService peer $ act . sel =<< svcGetLocal
+                                        _ -> return ()
                     SomeStorageWatcherHC sel act -> do
                         watchHeadWith serverOrigHead (\h -> sel (headStoredObject h) (headCache h)) $ \_ -> do
-                            withMVar serverPeers $ mapM_ $ \peer -> atomically $ do
-                                readTVar (peerIdentityVar peer) >>= \case
-                                    PeerIdentityFull _ -> writeTQueue serverIOActions $ do
-                                        runPeerService peer $ act =<< (sel <$> getLocalHead <*> getLocalHeadCache @LocalState Proxy)
-                                    _ -> return ()
+                            atomically $ do
+                                readTVar serverPeers >>= \ps -> forM_ ps $ \peer -> do
+                                    readTVar (peerIdentityVar peer) >>= \case
+                                        PeerIdentityFull _ -> writeTQueue serverIOActions $ do
+                                            runPeerService peer $ act =<< (sel <$> getLocalHead <*> getLocalHeadCache @LocalState Proxy)
+                                        _ -> return ()
                     GlobalStorageWatcher sel act -> do
                         watchHeadWith serverOrigHead (sel . headStoredObject) $ \x -> do
                             atomically $ writeTQueue serverIOActions $ do
@@ -447,12 +449,14 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                 readFlowIO serverControlFlow >>= \case
                     NewConnection conn mbpid -> do
                         let paddr = connAddress conn
-                        peer <- modifyMVar serverPeers $ \pvalue -> do
-                            case M.lookup paddr pvalue of
-                                Just peer -> return (pvalue, peer)
-                                Nothing -> do
-                                    peer <- mkPeer server paddr
-                                    return (M.insert paddr peer pvalue, peer)
+                        peer <- atomically $ do
+                            readTVar serverPeers >>= \pvalue -> do
+                                case M.lookup paddr pvalue of
+                                    Just peer -> return peer
+                                    Nothing -> do
+                                        peer <- mkPeer server paddr
+                                        writeTVar serverPeers $ M.insert paddr peer pvalue
+                                        return peer
 
                         forkServerThread server "peer-handler" $ do
                             atomically $ do
@@ -541,20 +545,20 @@ startServer serverOptions serverOrigHead logd' serverServices = do
 
 stopServer :: Server -> IO ()
 stopServer server@Server {..} = do
-    withMVar serverPeers $ \peers -> do
-        ( global, peerStates ) <- atomically $ (,)
+    ( global, peerStates ) <- atomically $ do
+        readTVar serverPeers >>= \peers -> (,)
             <$> takeTMVar serverServiceStates
             <*> (forM (M.elems peers) $ \p@Peer {..} -> ( p, ) <$> takeTMVar peerServiceState)
 
-        forM_ global $ \(SomeServiceGlobalState (proxy :: Proxy s) gs) -> do
-            ps <- forM peerStates $ \( peer, states ) ->
-                return $ ( peer, ) $ case M.lookup (serviceID proxy) states of
-                    Just (SomeServiceState (_ :: Proxy ps) pstate)
-                        | Just (Refl :: s :~: ps) <- eqT
-                        -> pstate
-                    _ -> emptyServiceState proxy
-            serviceStopServer proxy server gs ps
-        mapM_ killThread =<< takeMVar serverThreads
+    forM_ global $ \(SomeServiceGlobalState (proxy :: Proxy s) gs) -> do
+        ps <- forM peerStates $ \( peer, states ) ->
+            return $ ( peer, ) $ case M.lookup (serviceID proxy) states of
+                Just (SomeServiceState (_ :: Proxy ps) pstate)
+                    | Just (Refl :: s :~: ps) <- eqT
+                    -> pstate
+                _ -> emptyServiceState proxy
+        serviceStopServer proxy server gs ps
+    mapM_ killThread =<< takeMVar serverThreads
 #ifdef ENABLE_SOCKETS
     takeMVar serverSocketClosed
 #endif
@@ -994,14 +998,14 @@ receivedFromCustomAddress :: PeerAddressType addr => Server -> addr -> ByteStrin
 receivedFromCustomAddress Server {..} addr msg = do
     writeFlowIO serverRawPath ( CustomPeerAddress addr, msg )
 
-mkPeer :: Server -> PeerAddress -> IO Peer
+mkPeer :: Server -> PeerAddress -> STM Peer
 mkPeer peerServer_ peerAddress = do
-    peerState <- newTVarIO (PeerInit [])
-    peerIdentityVar <- newTVarIO . PeerIdentityUnknown =<< newTVarIO []
-    peerStorage_ <- deriveEphemeralStorage $ serverStorage peerServer_
-    peerInStorage <- derivePartialStorage peerStorage_
-    peerServiceState <- newTMVarIO M.empty
-    peerWaitingRefs <- newTMVarIO []
+    peerState <- newTVar (PeerInit [])
+    peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
+    peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
+    peerInStorage <- unsafeIOToSTM $ derivePartialStorage peerStorage_
+    peerServiceState <- newTMVar M.empty
+    peerWaitingRefs <- newTMVar []
     return Peer {..}
 
 serverPeer :: Server -> SockAddr -> IO Peer
@@ -1020,46 +1024,44 @@ serverPeerCustom :: PeerAddressType addr => Server -> addr -> IO Peer
 serverPeerCustom server addr = serverPeer' server (CustomPeerAddress addr)
 
 serverPeer' :: Server -> PeerAddress -> IO Peer
-serverPeer' server paddr = do
-    (peer, hello) <- modifyMVar (serverPeers server) $ \pvalue -> do
+serverPeer' server paddr = atomically $ do
+    readTVar (serverPeers server) >>= \pvalue -> do
         case M.lookup paddr pvalue of
-             Just peer -> return (pvalue, (peer, False))
-             Nothing -> do
-                 peer <- mkPeer server paddr
-                 return (M.insert paddr peer pvalue, (peer, True))
-    when hello $ atomically $ do
-        writeFlow (serverControlFlow server) (RequestConnection paddr)
-    return peer
+            Just peer -> return peer
+            Nothing -> do
+                peer <- mkPeer server paddr
+                writeTVar (serverPeers server) $ M.insert paddr peer pvalue
+                writeFlow (serverControlFlow server) (RequestConnection paddr)
+                return peer
 
 findPeer :: Server -> (Peer -> IO Bool) -> IO (Maybe Peer)
-findPeer server test = withMVar (serverPeers server) (helper . M.elems)
+findPeer server test = helper . M.elems =<< atomically (readTVar (serverPeers server))
   where
     helper (p : ps) = test p >>= \case True  -> return (Just p)
                                        False -> helper ps
     helper []       = return Nothing
 
 dropPeer :: MonadIO m => Peer -> m ()
-dropPeer peer = liftIO $ do
-    modifyMVar_ (serverPeers $ peerServer peer) $ dropPeerInner peer
+dropPeer peer = liftIO $ atomically $ do
+    dropPeerInner peer
 
 dropPeerAddress :: MonadIO m => Server -> PeerAddress -> m ()
-dropPeerAddress server paddr = liftIO $ do
-    modifyMVar_ (serverPeers server) $ \pvalue -> do
+dropPeerAddress server paddr = liftIO $ atomically $ do
+    readTVar (serverPeers server) >>= \pvalue -> do
         case find ((paddr ==) . peerAddress) pvalue of
-            Just peer -> dropPeerInner peer pvalue
-            Nothing -> return pvalue
+            Just peer -> dropPeerInner peer
+            Nothing -> return ()
 
-dropPeerInner :: Peer -> Map PeerAddress Peer -> IO (Map PeerAddress Peer)
-dropPeerInner peer pvalue = do
-    atomically $ do
-        readTVar (peerState peer) >>= \case
-            PeerConnected conn -> do
-                connClose conn
-                writeTChan (serverChanPeer $ peerServer peer) peer
-                notifyServicesOfPeer False peer
-            _ -> return ()
-        writeTVar (peerState peer) PeerDropped
-    return $ M.delete (peerAddress peer) pvalue
+dropPeerInner :: Peer -> STM ()
+dropPeerInner peer = do
+    readTVar (peerState peer) >>= \case
+        PeerConnected conn -> do
+            connClose conn
+            writeTChan (serverChanPeer $ peerServer peer) peer
+            notifyServicesOfPeer False peer
+        _ -> return ()
+    writeTVar (peerState peer) PeerDropped
+    modifyTVar' (serverPeers $ peerServer peer) $ M.delete (peerAddress peer)
 
 isPeerDropped :: MonadIO m => Peer -> m Bool
 isPeerDropped peer = liftIO $ atomically $ readTVar (peerState peer) >>= \case
