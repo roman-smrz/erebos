@@ -88,6 +88,10 @@ initialRetransmitTimeout = fromNanoSecs $   1 {- s-} * 10^(9 :: Int)
 minRetransmitTimeout     = fromNanoSecs $ 400 {-ms-} * 10^(6 :: Int)
 maxRetransmitTimeout     = fromNanoSecs $  60 {- s-} * 10^(9 :: Int)
 
+maxRetransmitCount, maxRetransmitCountOnInit :: Int
+maxRetransmitCount = 4
+maxRetransmitCountOnInit = 2
+
 
 data TransportPacket a = TransportPacket TransportHeader [a]
 
@@ -250,6 +254,7 @@ data Connection addr = Connection
     , cToAcknowledge :: TVar [ Integer ]
     , cRetransmitTimer :: TVar (Maybe TimeSpec)
     , cRetransmitTimeout :: TVar TimeSpec
+    , cRetransmitCount :: TVar Int
     , cMeasuringRtt :: TVar Bool
     , cRoundTripTime :: TVar (Maybe RoundTripTime)
     , cNextKeepAlive :: TVar (Maybe TimeSpec)
@@ -632,6 +637,7 @@ newConnection cGlobalState@GlobalState {..} addr = do
     cToAcknowledge <- newTVar []
     cRetransmitTimer <- newTVar Nothing
     cRetransmitTimeout <- newTVar initialRetransmitTimeout
+    cRetransmitCount <- newTVar (maxRetransmitCount - maxRetransmitCountOnInit)
     cMeasuringRtt <- newTVar False
     cRoundTripTime <- newTVar Nothing
     cNextKeepAlive <- newTVar Nothing
@@ -1044,8 +1050,10 @@ processOutgoing gs@GlobalState {..} = do
 
                 writeTVar cRetransmitTimer Nothing
                 modifyTVar' cRetransmitTimeout $ min maxRetransmitTimeout . (2 *)
+                rcount <- readTVar cRetransmitCount
 
-                if | spRetryCount sp < 2 -> do
+                if | rcount < maxRetransmitCount -> do
+                        writeTVar cRetransmitCount $ rcount + 1
                         writeTVar cSentPackets $ map (\p -> p { spResend = True }) rest
                         return $ resendBytes conn Nothing sp
                    | otherwise -> do
@@ -1127,6 +1135,8 @@ processAcknowledgements GlobalState {} conn@Connection {..} now header = do
 
     mapM_ (updateRoundTripTime conn) $
         map ((now -) . spTime) $ filter spMeasureRtt acked
+    when (not (null acked)) $ do
+        writeTVar cRetransmitCount 0
 
     if | null notAcked -> do
             writeTVar cRetransmitTimer Nothing
