@@ -174,11 +174,19 @@ data Peer = Peer
 
 -- | Get current main address of the peer (used to send new packets).
 getPeerAddress :: MonadIO m => Peer -> m PeerAddress
-getPeerAddress = liftIO . return . peerAddress
+getPeerAddress peer = liftIO $ atomically $ do
+    readTVar (peerState peer) >>= return . \case
+        PeerInit a _ _ -> a
+        PeerConnected c _ _ -> connAddress c
+        PeerDropped a -> a
 
 -- | Get all known addresses of given peer.
 getPeerAddresses :: MonadIO m => Peer -> m [ PeerAddress ]
-getPeerAddresses = fmap (: []) . getPeerAddress
+getPeerAddresses peer = liftIO $ atomically $ do
+    readTVar (peerState peer) >>= return . \case
+        PeerInit a _ _ -> [ a ]
+        PeerConnected c cs _ -> connAddress c : map connAddress cs
+        PeerDropped a -> [ a ]
 
 peerServer :: Peer -> Server
 peerServer = peerServer_
@@ -189,16 +197,16 @@ peerStorage = peerStorage_
 getPeerChannel :: Peer -> STM ChannelState
 getPeerChannel Peer {..} =
     readTVar peerState >>= \case
-        PeerInit _ -> return ChannelNone
-        PeerConnected conn -> connGetChannel conn
-        PeerDropped -> return ChannelClosed
+        PeerInit {} -> return ChannelNone
+        PeerConnected conn _ _ -> connGetChannel conn
+        PeerDropped {} -> return ChannelClosed
 
 setPeerChannel :: Peer -> ChannelState -> STM ()
 setPeerChannel Peer {..} ch = do
     readTVar peerState >>= \case
-        PeerInit _ -> retry
-        PeerConnected conn -> connSetChannel conn ch
-        PeerDropped -> return ()
+        PeerInit {} -> retry
+        PeerConnected conn _ _ -> connSetChannel conn ch
+        PeerDropped {} -> return ()
 
 instance Eq Peer where
     (==) = (==) `on` peerIdentityVar
@@ -253,9 +261,9 @@ getPeerIdentity = liftIO . atomically . readTVar . peerIdentityVar
 
 
 data PeerState
-    = PeerInit [ ( SecurityRequirement, TransportPacket Ref, [ TransportHeaderItem ] ) ]
-    | PeerConnected (Connection PeerAddress)
-    | PeerDropped
+    = PeerInit PeerAddress [ PeerAddress ] [ ( SecurityRequirement, TransportPacket Ref, [ TransportHeaderItem ] ) ]
+    | PeerConnected (Connection PeerAddress) [ Connection PeerAddress ] [ PeerAddress ]
+    | PeerDropped PeerAddress
 
 
 lookupServiceType :: [TransportHeaderItem] -> Maybe ServiceID
@@ -461,12 +469,12 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                         forkServerThread server "peer-handler" $ do
                             atomically $ do
                                 readTVar (peerState peer) >>= \case
-                                    PeerInit packets -> do
+                                    PeerInit addr addrs packets -> do
                                         writeFlowBulk (connData conn) $ reverse packets
-                                        writeTVar (peerState peer) (PeerConnected conn)
-                                    PeerConnected _ -> do
-                                        writeTVar (peerState peer) (PeerConnected conn)
-                                    PeerDropped -> do
+                                        writeTVar (peerState peer) (PeerConnected conn [] (filter (/= paddr) (addr : addrs)))
+                                    PeerConnected {} -> do
+                                        connClose conn
+                                    PeerDropped _ -> do
                                         connClose conn
 
                             case mbpid of
@@ -1000,7 +1008,7 @@ receivedFromCustomAddress Server {..} addr msg = do
 
 mkPeer :: Server -> PeerAddress -> STM Peer
 mkPeer peerServer_ peerAddress = do
-    peerState <- newTVar (PeerInit [])
+    peerState <- newTVar (PeerInit peerAddress [] [])
     peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
     peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
     peerInStorage <- unsafeIOToSTM $ derivePartialStorage peerStorage_
@@ -1055,18 +1063,22 @@ dropPeerAddress server paddr = liftIO $ atomically $ do
 dropPeerInner :: Peer -> STM ()
 dropPeerInner peer = do
     readTVar (peerState peer) >>= \case
-        PeerConnected conn -> do
-            connClose conn
+        PeerInit a _ _ -> do
+            writeTVar (peerState peer) $ PeerDropped a
+            modifyTVar' (serverPeers $ peerServer peer) $ M.delete (peerAddress peer)
+        PeerConnected c cs _ -> do
+            mapM_ connClose (c : cs)
             writeTChan (serverChanPeer $ peerServer peer) peer
             notifyServicesOfPeer False peer
-        _ -> return ()
-    writeTVar (peerState peer) PeerDropped
-    modifyTVar' (serverPeers $ peerServer peer) $ M.delete (peerAddress peer)
+            writeTVar (peerState peer) $ PeerDropped (connAddress c)
+            modifyTVar' (serverPeers $ peerServer peer) $ M.delete (peerAddress peer)
+        PeerDropped {} -> do
+            return ()
 
 isPeerDropped :: MonadIO m => Peer -> m Bool
 isPeerDropped peer = liftIO $ atomically $ readTVar (peerState peer) >>= \case
-    PeerDropped -> return True
-    _           -> return False
+    PeerDropped {} -> return True
+    _              -> return False
 
 sendToPeer :: (Service s, MonadIO m) => Peer -> s -> m ()
 sendToPeer peer = sendManyToPeer peer . (: [])
@@ -1094,8 +1106,8 @@ sendToPeerList peer parts = do
                 forM parts $ \case
                     ServiceOpenStream cb -> do
                         conn <- lift (readTVar (peerState peer)) >>= \case
-                            PeerConnected conn -> return conn
-                            _                  -> throwError "can't open stream without established connection"
+                            PeerConnected conn _ _ -> return conn
+                            _                      -> throwError "can't open stream without established connection"
                         (hdr, writer, handler) <- liftEither =<< lift (connAddWriteStream conn)
 
                         lift $ writeTQueue (serverIOActions (peerServer peer)) $ do
@@ -1127,9 +1139,9 @@ sendToPeerList peer parts = do
 sendToPeerS' :: SecurityRequirement -> Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
 sendToPeerS' secure Peer {..} ackedBy packet = do
     readTVar peerState >>= \case
-        PeerInit xs -> writeTVar peerState $ PeerInit $ (secure, packet, ackedBy) : xs
-        PeerConnected conn -> writeFlow (connData conn) (secure, packet, ackedBy)
-        PeerDropped -> return ()
+        PeerInit a as xs -> writeTVar peerState $ PeerInit a as $ ( secure, packet, ackedBy ) : xs
+        PeerConnected conn _ _ -> writeFlow (connData conn) ( secure, packet, ackedBy )
+        PeerDropped {} -> return ()
 
 sendToPeerS :: Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
 sendToPeerS = sendToPeerS' EncryptedOnly
