@@ -508,7 +508,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                                 DatagramAddress _ -> return ()
                                                 CustomPeerAddress caddr -> connectionToAddressClosed caddr `catch`
                                                     \(e :: SomeException) -> atomically $ logd $ "connectionToAddressClosed on " <> show paddr <> " failed: " <> show e
-                                            dropPeer peer
+                                            atomically $ dropPeerAddressFrom peer paddr
                                 peerLoop
 
                     ReceivedAnnounce addr _ -> do
@@ -1056,18 +1056,10 @@ findPeer server test = helper =<< atomically (readTVar (serverPeers server))
     helper []       = return Nothing
 
 dropPeer :: MonadIO m => Peer -> m ()
-dropPeer peer = liftIO $ atomically $ do
-    dropPeerInner peer
+dropPeer = liftIO . atomically . dropPeerSTM
 
-dropPeerAddress :: MonadIO m => Server -> PeerAddress -> m ()
-dropPeerAddress server paddr = liftIO $ atomically $ do
-    readTVar (serverPeers server) >>= \pvalue -> do
-        case find ((paddr ==) . peerAddress) pvalue of
-            Just peer -> dropPeerInner peer
-            Nothing -> return ()
-
-dropPeerInner :: Peer -> STM ()
-dropPeerInner peer = do
+dropPeerSTM :: Peer -> STM ()
+dropPeerSTM peer = do
     readTVar (peerState peer) >>= \case
         PeerInit a _ _ -> do
             writeTVar (peerState peer) $ PeerDropped a
@@ -1080,6 +1072,52 @@ dropPeerInner peer = do
             modifyTVar' (serverPeers $ peerServer peer) $ filter (/= peer)
         PeerDropped {} -> do
             return ()
+
+dropPeerAddress :: MonadIO m => Server -> PeerAddress -> m ()
+dropPeerAddress server paddr = liftIO $ atomically $ do
+    pvalue <- readTVar (serverPeers server)
+    forM_ pvalue $ \peer -> dropPeerAddressFrom peer paddr
+
+dropPeerAddressFrom :: Peer -> PeerAddress -> STM ()
+dropPeerAddressFrom peer paddr = do
+    readTVar (peerState peer) >>= \case
+        PeerInit a as packets
+            | a == paddr, a' : as' <- as
+            -> do
+                writeTVar (peerState peer) $ PeerInit a' as' packets
+                writeFlow (serverControlFlow (peerServer peer)) (RequestConnection a')
+                writeTChan (serverChanPeer (peerServer peer)) peer
+
+            | a == paddr, [] <- as
+            -> dropPeerSTM peer
+
+            | paddr `elem` as
+            -> writeTVar (peerState peer) $ PeerInit a (filter (/= paddr) as) packets
+
+            | otherwise
+            -> return ()
+
+        PeerConnected c cs addrs
+            | connAddress c == paddr
+            , c' : cs' <- cs
+            -> do
+                connClose c
+                writeTVar (peerState peer) $ PeerConnected c' cs' addrs
+                writeTChan (serverChanPeer (peerServer peer)) peer
+
+            | connAddress c == paddr
+            -> dropPeerSTM peer
+
+            | ( dropped@(_ : _), keep ) <- partition ((paddr ==) . connAddress) cs
+            -> do
+                mapM_ connClose dropped
+                writeTVar (peerState peer) $ PeerConnected c keep addrs
+
+            | otherwise
+            -> return ()
+
+        PeerDropped {}
+            -> return ()
 
 isPeerDropped :: MonadIO m => Peer -> m Bool
 isPeerDropped peer = liftIO $ atomically $ readTVar (peerState peer) >>= \case
