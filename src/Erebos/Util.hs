@@ -47,6 +47,12 @@ intersectsSorted (x:xs) (y:ys) | x < y     = intersectsSorted xs (y:ys)
 intersectsSorted _ _ = False
 
 
+findM :: Monad m => (a -> m Bool) -> [ a ] -> m (Maybe a)
+findM _ [] = return Nothing
+findM p (x : xs) = p x >>= \case True  -> return (Just x)
+                                 False -> findM p xs
+
+
 showHex :: ToByteString ba => ba -> ByteString
 showHex = B.concat . map showHexByte . B.unpack . toByteString
     where showHexChar x | x < 10    = x + o '0'
