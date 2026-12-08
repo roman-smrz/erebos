@@ -62,6 +62,8 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Void
 
+import GHC.Conc.Sync (unsafeIOToSTM)
+
 import System.Clock
 
 import Crypto as C
@@ -287,12 +289,17 @@ connSetChannel :: Connection addr -> ChannelState -> STM ()
 connSetChannel Connection {..} ch = do
     writeTVar cChannel ch
 
-connClose :: Connection addr -> STM ()
-connClose conn@Connection {..} = do
+connClose :: [ TransportHeaderItem ] -> Connection addr -> STM ()
+connClose headers conn@Connection {..} = do
     let GlobalState {..} = cGlobalState
     readTVar cChannel >>= \case
         ChannelClosed -> return ()
-        _ -> do
+        ch -> do
+            when (not $ null headers) $ do
+                cookies <- generateCookieHeaders conn ch
+                let msg = BL.toStrict $ serializeObject $ transportToObject gStorage $ TransportHeader $
+                        headers ++ cookies
+                writeFlow gDataFlow ( cAddress, msg )
             writeTVar cChannel ChannelClosed
             writeTVar gConnections . filter (/=conn) =<< readTVar gConnections
             writeFlow cDataInternal Nothing
@@ -844,16 +851,16 @@ cookieEchoReceived GlobalState {..} conn@Connection {..} mbpid = do
         update
         writeFlow gControlFlow (NewConnection conn mbpid)
 
-generateCookieHeaders :: Connection addr -> ChannelState -> IO [TransportHeaderItem]
+generateCookieHeaders :: Connection addr -> ChannelState -> STM [ TransportHeaderItem ]
 generateCookieHeaders Connection {..} ch = catMaybes <$> sequence [ echoHeader, setHeader ]
   where
-    echoHeader = fmap CookieEcho <$> atomically (readTVar cCookie)
+    echoHeader = fmap CookieEcho <$> readTVar cCookie
     setHeader = case ch of
         ChannelCookieWait {} -> addCookie
         ChannelCookieReceived {} -> addCookie
         ChannelOurRequest {} -> addCookie
         _ -> return Nothing
-    addCookie = Just . CookieSet <$> createCookie cGlobalState cAddress
+    addCookie = Just . CookieSet <$> unsafeIOToSTM (createCookie cGlobalState cAddress)
 
 createCookie :: GlobalState addr -> addr -> IO Cookie
 createCookie GlobalState {..} addr = do
@@ -896,7 +903,7 @@ reservePacket conn@Connection {..} = do
         retry
 
     writeTVar cReservedPackets $ reserved + 1
-    return $ ReservedToSend Nothing (return ()) (atomically $ connClose conn)
+    return $ ReservedToSend Nothing (return ()) (atomically $ connClose [] conn)
 
 resendBytes :: Connection addr -> Maybe ReservedToSend -> SentPacket -> IO ()
 resendBytes conn@Connection {..} reserved sp = do
@@ -996,7 +1003,7 @@ processOutgoing gs@GlobalState {..} = do
                         | otherwise = BL.empty
 
                 let usePlaintext = do
-                        plain <- mkPlain <$> generateCookieHeaders conn channel
+                        plain <- mkPlain <$> atomically (generateCookieHeaders conn channel)
                         return $ Just (BL.toStrict plain, plainAckedBy)
 
                 let useEncryption ch = do

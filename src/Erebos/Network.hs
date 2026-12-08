@@ -472,7 +472,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                             writeTVar (peerState peer) (PeerConnected conn [] (filter (/= paddr) (addr : addrs)))
                                             return (Just peer)
                                         _ -> do
-                                            connClose conn
+                                            connClose [] conn
                                             return Nothing
                                     Nothing -> do
                                         peer <- mkPeer server paddr []
@@ -514,7 +514,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                                 DatagramAddress _ -> return ()
                                                 CustomPeerAddress caddr -> connectionToAddressClosed caddr `catch`
                                                     \(e :: SomeException) -> atomically $ logd $ "connectionToAddressClosed on " <> show paddr <> " failed: " <> show e
-                                            atomically $ dropPeerAddressFrom peer paddr
+                                            atomically $ dropPeerAddressFrom peer paddr []
                                 peerLoop
 
                     ReceivedAnnounce addr _ -> do
@@ -759,14 +759,23 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                         liftSTM $ finalizedChannel peer ch identity
                     _ -> return ()
 
-            Rejected dgst
-                | peerRequest : _ <- mapMaybe (\case TrChannelRequest d -> Just d; _ -> Nothing) headers
-                , peerRequest < dgst
-                -> return () -- Our request was rejected due to lower priority
+            Rejected dgst -> do
+                liftSTM (getPeerChannel peer) >>= \case
+                    ChannelOurRequest req
+                        | dgst == refDigest (storedRef req)
+                        , peerRequest : _ <- mapMaybe (\case TrChannelRequest d -> Just d; _ -> Nothing) headers
+                        , peerRequest < dgst
+                        -> return () -- Our request was rejected due to lower priority
 
-                | otherwise -> do
-                    logd $ "rejected by peer: " ++ show dgst
-                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected dgst )
+                        | dgst == refDigest (storedRef req)
+                        -> do
+                            logd $ "channel request rejected by peer: " ++ show (connAddress conn)
+                            liftSTM $ writeTQueue (serverIOActions server) $ liftIO $ atomically $ do
+                                dropPeerAddressFrom peer (connAddress conn) []
+
+                    _ -> do
+                        logd $ "rejected by peer: " ++ show dgst
+                        liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected dgst )
 
             DataRequest dgst
                 | secure || dgst `elem` plaintextRefs -> do
@@ -835,7 +844,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
             TrChannelRequest dgst -> do
                 let process = do
                         addHeader $ Acknowledged dgst
-                        wref <- newWaitingRef dgst $ handleChannelRequest peer identity
+                        wref <- newWaitingRef dgst $ handleChannelRequest peer conn identity
                         liftSTM $ setPeerChannel peer $ ChannelPeerRequest wref
                     reject = addHeader $ Rejected dgst
 
@@ -853,7 +862,12 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                     ChannelPeerRequest prev
                         | dgst == wrDigest prev -> addHeader $ Acknowledged dgst
                         | otherwise -> process
-                    ChannelOurAccept {} -> reject
+                    ChannelOurAccept acc _
+                        | dgst == refDigest (storedRef (caRequest (fromSigned acc)))
+                        -> do -- already accepted request
+                            addHeader $ Acknowledged dgst
+                        | otherwise
+                        -> reject
                     ChannelEstablished {} -> process
                     ChannelClosed {} -> return ()
 
@@ -915,10 +929,12 @@ setupChannel identity peer upid = do
             ChannelCookieConfirmed -> sendChannelRequest
             _ -> return ()
 
-handleChannelRequest :: Peer -> UnifiedIdentity -> Ref -> WaitingRefCallback
-handleChannelRequest peer identity req = do
+handleChannelRequest :: Peer -> Connection PeerAddress -> UnifiedIdentity -> Ref -> WaitingRefCallback
+handleChannelRequest peer conn identity req = do
     withPeerIdentity peer $ \upid -> do
-        (acc, ch) <- flip runReaderT (peerStorage peer) $ acceptChannelRequest identity upid (wrappedLoad req)
+        ( acc, ch ) <- flip runReaderT (peerStorage peer) $ do
+            acceptChannelRequest identity upid (wrappedLoad req)
+                `onErrorInternal` liftIO (atomically $ dropPeerAddressFrom peer (connAddress conn) [ Rejected (refDigest req) ])
         liftIO $ atomically $ do
             getPeerChannel peer >>= \case
                 ChannelPeerRequest wr | wrDigest wr == refDigest req -> do
@@ -937,11 +953,13 @@ handleChannelRequest peer identity req = do
 handleChannelAccept :: UnifiedIdentity -> PartialRef -> PacketHandler ()
 handleChannelAccept identity accref = do
     peer <- gets phPeer
+    conn <- gets phConnection
     liftSTM $ writeTQueue (serverIOActions $ peerServer peer) $ do
         withPeerIdentity peer $ \upid -> do
             copyRef (peerStorage peer) accref >>= \case
                 Right acc -> do
                     ch <- acceptedChannel identity upid (wrappedLoad acc)
+                        `onErrorInternal` liftIO (atomically $ dropPeerAddressFrom peer (connAddress conn) [])
                     liftIO $ atomically $ do
                         sendToPeerS peer [] $ TransportPacket (TransportHeader [Acknowledged $ refDigest accref]) []
                         finalizedChannel peer ch identity
@@ -1062,16 +1080,16 @@ findPeer server test = helper =<< atomically (readTVar (serverPeers server))
     helper []       = return Nothing
 
 dropPeer :: MonadIO m => Peer -> m ()
-dropPeer = liftIO . atomically . dropPeerSTM
+dropPeer = liftIO . atomically . dropPeerSTM []
 
-dropPeerSTM :: Peer -> STM ()
-dropPeerSTM peer = do
+dropPeerSTM :: [ TransportHeaderItem ] -> Peer -> STM ()
+dropPeerSTM headers peer = do
     readTVar (peerState peer) >>= \case
         PeerInit a _ _ -> do
             writeTVar (peerState peer) $ PeerDropped a
             modifyTVar' (serverPeers $ peerServer peer) $ filter (/= peer)
         PeerConnected c cs _ -> do
-            mapM_ connClose (c : cs)
+            mapM_ (connClose headers) (c : cs)
             writeTChan (serverChanPeer $ peerServer peer) peer
             notifyServicesOfPeer False peer
             writeTVar (peerState peer) $ PeerDropped (connAddress c)
@@ -1082,10 +1100,10 @@ dropPeerSTM peer = do
 dropPeerAddress :: MonadIO m => Server -> PeerAddress -> m ()
 dropPeerAddress server paddr = liftIO $ atomically $ do
     pvalue <- readTVar (serverPeers server)
-    forM_ pvalue $ \peer -> dropPeerAddressFrom peer paddr
+    forM_ pvalue $ \peer -> dropPeerAddressFrom peer paddr []
 
-dropPeerAddressFrom :: Peer -> PeerAddress -> STM ()
-dropPeerAddressFrom peer paddr = do
+dropPeerAddressFrom :: Peer -> PeerAddress -> [ TransportHeaderItem ] -> STM ()
+dropPeerAddressFrom peer paddr headers = do
     readTVar (peerState peer) >>= \case
         PeerInit a as packets
             | a == paddr, a' : as' <- as
@@ -1095,7 +1113,7 @@ dropPeerAddressFrom peer paddr = do
                 writeTChan (serverChanPeer (peerServer peer)) peer
 
             | a == paddr, [] <- as
-            -> dropPeerSTM peer
+            -> dropPeerSTM headers peer
 
             | paddr `elem` as
             -> writeTVar (peerState peer) $ PeerInit a (filter (/= paddr) as) packets
@@ -1107,23 +1125,23 @@ dropPeerAddressFrom peer paddr = do
             | connAddress c == paddr
             , c' : cs' <- cs
             -> do
-                connClose c
+                connClose headers c
                 writeTVar (peerState peer) $ PeerConnected c' cs' addrs
                 writeTChan (serverChanPeer (peerServer peer)) peer
 
             | connAddress c == paddr
             , a' : as' <- addrs
             -> do
-                connClose c
+                connClose headers c
                 writeTVar (peerState peer) $ PeerInit a' as' []
                 writeFlow (serverControlFlow (peerServer peer)) (RequestConnection a')
 
             | connAddress c == paddr
-            -> dropPeerSTM peer
+            -> dropPeerSTM headers peer
 
             | ( dropped@(_ : _), keep ) <- partition ((paddr ==) . connAddress) cs
             -> do
-                mapM_ connClose dropped
+                mapM_ (connClose headers) dropped
                 writeTVar (peerState peer) $ PeerConnected c keep addrs
 
             | otherwise
@@ -1330,6 +1348,10 @@ requestDataFromPeer peer@Peer {..} dgst bound callback = do
         putTMVar peerWaitingRefs . (wref :) =<< takeTMVar peerWaitingRefs
         writeTQueue (serverDataResponse peerServer_) ( peer, AddedWaitingRef )
 
+
+-- Control.Monad.Except.onError is available only since mtl-2.3.2
+onErrorInternal :: MonadError e m => m a -> m b -> m a
+onErrorInternal act err = act `catchError` \e -> err >> throwError e
 
 #ifdef ENABLE_SOCKETS
 
