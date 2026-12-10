@@ -163,8 +163,7 @@ servicePacketTracer = ServicePacketTracer
 
 
 data Peer = Peer
-    { peerAddress :: PeerAddress
-    , peerServer_ :: Server
+    { peerServer_ :: Server
     , peerState :: TVar PeerState
     , peerIdentityVar :: TVar PeerIdentity
     , peerStorage_ :: Storage
@@ -649,7 +648,7 @@ runPacketHandler secure peer@Peer {..} conn act = do
     let logd = writeTQueue $ serverErrorLog peerServer_
     runExceptT (flip execStateT (PacketHandlerState peer conn [] [] [] Nothing False) $ unPacketHandler act) >>= \case
         Left err -> do
-            logd $ "Error in handling packet from " ++ show peerAddress ++ ": " ++ err
+            logd $ "Error in handling packet from " ++ show (connAddress conn) ++ ": " ++ err
         Right ph -> do
             when (not $ null $ phHead ph) $ do
                 body <- case phBodyStream ph of
@@ -1013,8 +1012,8 @@ receivedFromCustomAddress Server {..} addr msg = do
     writeFlowIO serverRawPath ( CustomPeerAddress addr, msg )
 
 mkPeer :: Server -> PeerAddress -> STM Peer
-mkPeer peerServer_ peerAddress = do
-    peerState <- newTVar (PeerInit peerAddress [] [])
+mkPeer peerServer_ paddr = do
+    peerState <- newTVar (PeerInit paddr [] [])
     peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
     peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
     peerInStorage <- unsafeIOToSTM $ derivePartialStorage peerStorage_
@@ -1177,8 +1176,10 @@ sendToPeerList peer parts = do
 
     case res of
         Right () -> return ()
-        Left err -> liftIO $ atomically $ writeTQueue (serverErrorLog $ peerServer peer) $
-            "failed to prepare packet to " <> show (peerAddress peer) <> ": " <> err
+        Left err -> liftIO $ do
+            paddr <- getPeerAddress peer
+            atomically $ writeTQueue (serverErrorLog $ peerServer peer) $
+                "failed to prepare packet to " <> show paddr <> ": " <> err
 
 sendToPeerS' :: SecurityRequirement -> Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
 sendToPeerS' secure Peer {..} ackedBy packet = do
