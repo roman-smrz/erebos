@@ -289,12 +289,16 @@ data ReceivedDataResponse
 
 newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler WaitingRef
 newWaitingRef dgst act = do
-    peer@Peer {..} <- gets phPeer
+    peer <- gets phPeer
+    liftSTM $ newWaitingRefSTM peer dgst act
+
+newWaitingRefSTM :: Peer -> RefDigest -> (Ref -> WaitingRefCallback) -> STM WaitingRef
+newWaitingRefSTM peer@Peer {..} dgst act = do
     let cb (DataRequestFulfilled ref) = act ref
         cb _                          = return ()
-    wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) maxBound cb <$> liftSTM (newTVar (Left []))
-    modifyTMVarP peerWaitingRefs (wref:)
-    liftSTM $ writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef )
+    wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) maxBound cb <$> newTVar (Left [])
+    putTMVar peerWaitingRefs . (wref :) =<< takeTMVar peerWaitingRefs
+    writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef )
     return wref
 
 completeDataRequest :: Server -> WaitingRef -> DataRequestResult -> IO ()
@@ -679,9 +683,6 @@ readTVarP = liftSTM . readTVar
 
 writeTVarP :: TVar a -> a -> PacketHandler ()
 writeTVarP v = liftSTM . writeTVar v
-
-modifyTMVarP :: TMVar a -> (a -> a) -> PacketHandler ()
-modifyTMVarP v f = liftSTM $ putTMVar v . f =<< takeTMVar v
 
 data PacketHandlerState = PacketHandlerState
     { phPeer :: Peer
