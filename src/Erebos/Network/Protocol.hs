@@ -287,7 +287,9 @@ connGetChannel Connection {..} = readTVar cChannel
 
 connSetChannel :: Connection addr -> ChannelState -> STM ()
 connSetChannel Connection {..} ch = do
-    writeTVar cChannel ch
+    readTVar cChannel >>= \case
+        ChannelClosed -> return ()
+        _ -> writeTVar cChannel ch
 
 connClose :: [ TransportHeaderItem ] -> Connection addr -> STM ()
 connClose headers conn@Connection {..} = do

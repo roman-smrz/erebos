@@ -226,13 +226,6 @@ getPeerChannel peer =
         PeerConnected conn _ _ -> connGetChannel conn
         PeerDropped {} -> return ChannelClosed
 
-setPeerChannel :: Peer -> ChannelState -> STM ()
-setPeerChannel peer ch = do
-    readPeerVar peerState peer >>= \case
-        PeerInit {} -> retry
-        PeerConnected conn _ _ -> connSetChannel conn ch
-        PeerDropped {} -> return ()
-
 instance Eq Peer where
     (==) = (==) `on` peerData
 
@@ -305,8 +298,8 @@ lookupNewStreams [] = []
 
 data ReceivedDataResponse
     = AddedWaitingRef
-    | ReceivedDataResponse PartialRef
-    | ReceivedRejected RefDigest
+    | ReceivedDataResponse (Connection PeerAddress) PartialRef
+    | ReceivedRejected (Connection PeerAddress) RefDigest
 
 newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler WaitingRef
 newWaitingRef dgst act = do
@@ -422,7 +415,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                     ps <- atomically $ readTVar serverPeers
                     forM_ ps $ \peer -> atomically $ do
                         ((,) <$> readPeerVar peerIdentityVar peer <*> getPeerChannel peer) >>= \case
-                            (PeerIdentityFull _, ChannelEstablished _) ->
+                            ( PeerIdentityFull _, ChannelEstablished _ ) ->
                                 sendToPeerS peer ackedBy packet
                             _  -> return ()
 
@@ -523,7 +516,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
 
                                                 PeerIdentityFull pid -> do
                                                     liftSTM $ writeTQueue serverIOActions $ do
-                                                        setupChannel self peer pid
+                                                        setupChannel self peer conn pid
 
                                     Nothing -> return ()
 
@@ -624,8 +617,8 @@ dataResponseWorker server = do
                         = do
                             let spref = case npref of
                                     AddedWaitingRef -> "added"
-                                    ReceivedDataResponse pref -> "received " <> show (refDigest pref)
-                                    ReceivedRejected dgst -> "rejected " <> show dgst
+                                    ReceivedDataResponse _ pref -> "received " <> show (refDigest pref)
+                                    ReceivedRejected _ dgst -> "rejected " <> show dgst
                             atomically $ writeTQueue (serverErrorLog server) $
                                 "data response " <> spref <> " for " <> (show $ wrDigest wr) <> ": " <> show e
                             completeDataRequest server wr DataRequestFailed
@@ -648,8 +641,8 @@ dataResponseWorker server = do
                 handle handler $ do
                     case npref of
                         AddedWaitingRef -> tryCopy id
-                        ReceivedDataResponse pref -> tryCopy (filter $ (refDigest pref /=))
-                        ReceivedRejected dgst -> do
+                        ReceivedDataResponse _ pref -> tryCopy (filter $ (refDigest pref /=))
+                        ReceivedRejected _ dgst -> do
                             atomically (readTVar wrefStatus) >>= \case
                                 Left ds
                                     | dgst `elem` ds -> do
@@ -666,7 +659,11 @@ dataResponseWorker server = do
         when (not $ null reqs) $ do
             let packet = TransportPacket (TransportHeader $ map DataRequest reqs) []
                 ackedBy = concat [ [ Rejected r, DataResponse r ] | r <- reqs ]
-            atomically $ sendToPeerPlain peer ackedBy packet
+            atomically $ case npref of
+                ReceivedDataResponse conn _ ->
+                    sendToConnPlain conn ackedBy packet
+                _ ->
+                    sendToPeerPlain peer ackedBy packet
 
 
 newtype PacketHandler a = PacketHandler { unPacketHandler :: StateT PacketHandlerState (ExceptT String STM) a }
@@ -694,7 +691,7 @@ runPacketHandler secure peer@Peer {..} conn act = do
                                   (True, _) -> EncryptedOnly
                                   (False, False) -> PlaintextAllowed
                                   (False, True) -> PlaintextOnly
-                sendToPeerS' secreq peer (phAckedBy ph) packet
+                sendToConnS' secreq conn (phAckedBy ph) packet
 
 liftSTM :: STM a -> PacketHandler a
 liftSTM = PacketHandler . lift . lift
@@ -761,7 +758,7 @@ handlePacket :: Connection PeerAddress -> UnifiedIdentity -> Bool
 handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) prefs = atomically $ do
     let paddr = connAddress conn
     let server = peerServer peer
-    ochannel <- getPeerChannel peer
+    ochannel <- connGetChannel conn
     let sidentity = idData identity
         plaintextRefs = map (refDigest . storedRef) $ concatMap (collectStoredObjects . wrappedLoad) $ concat
             [ [ storedRef sidentity ]
@@ -776,13 +773,13 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
         let logd = liftSTM . writeTQueue (serverErrorLog server)
         forM_ headers $ \case
             Acknowledged dgst -> do
-                liftSTM (getPeerChannel peer) >>= \case
+                liftSTM (connGetChannel conn) >>= \case
                     ChannelOurAccept acc ch | refDigest (storedRef acc) == dgst -> do
-                        liftSTM $ finalizedChannel peer ch identity
+                        liftSTM $ finalizedChannel peer conn ch identity
                     _ -> return ()
 
             Rejected dgst -> do
-                liftSTM (getPeerChannel peer) >>= \case
+                liftSTM (connGetChannel conn) >>= \case
                     ChannelOurRequest req
                         | dgst == refDigest (storedRef req)
                         , peerRequest : _ <- mapMaybe (\case TrChannelRequest d -> Just d; _ -> Nothing) headers
@@ -797,7 +794,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
 
                     _ -> do
                         logd $ "rejected by peer: " ++ show dgst
-                        liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected dgst )
+                        liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected conn dgst )
 
             DataRequest dgst
                 | secure || dgst `elem` plaintextRefs -> do
@@ -831,7 +828,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 | Just pref <- find ((==dgst) . refDigest) prefs -> do
                     when (not secure) $ do
                         addHeader $ Acknowledged dgst
-                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse pref )
+                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse conn pref )
 
                 | streamNumber : _ <- lookupNewStreams headers -> do
                     streamReader <- acceptStream streamNumber
@@ -842,7 +839,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                             Right objs -> do
                                 forM_ objs $ \obj -> do
                                     pref <- storeObject (peerInStorage peer) obj
-                                    atomically $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse pref )
+                                    atomically $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse conn pref )
 
                 | otherwise -> throwError $ "mismatched data response " ++ show dgst
 
@@ -867,10 +864,10 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 let process = do
                         addHeader $ Acknowledged dgst
                         wref <- newWaitingRef dgst $ handleChannelRequest peer conn identity
-                        liftSTM $ setPeerChannel peer $ ChannelPeerRequest wref
+                        liftSTM $ connSetChannel conn $ ChannelPeerRequest wref
                     reject = addHeader $ Rejected dgst
 
-                liftSTM (getPeerChannel peer) >>= \case
+                liftSTM (connGetChannel conn) >>= \case
                     ChannelNone {} -> return ()
                     ChannelCookieWait {} -> return ()
                     ChannelCookieReceived {} -> process
@@ -897,7 +894,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 let process = do
                         handleChannelAccept identity $ partialRefFromDigest (peerInStorage peer) dgst
                     reject = addHeader $ Rejected dgst
-                liftSTM (getPeerChannel peer) >>= \case
+                liftSTM (connGetChannel conn) >>= \case
                     ChannelNone {} -> reject
                     ChannelCookieWait {} -> reject
                     ChannelCookieReceived {} -> reject
@@ -933,8 +930,8 @@ withPeerIdentity peer act = liftIO $ atomically $ readPeerVar peerIdentityVar pe
     PeerIdentityFull idt -> writeTQueue (serverIOActions $ peerServer peer) (act idt)
 
 
-setupChannel :: UnifiedIdentity -> Peer -> UnifiedIdentity -> WaitingRefCallback
-setupChannel identity peer upid = do
+setupChannel :: UnifiedIdentity -> Peer -> Connection PeerAddress -> UnifiedIdentity -> WaitingRefCallback
+setupChannel identity peer conn upid = do
     req <- flip runReaderT (peerStorage peer) $ createChannelRequest identity upid
     let reqref = refDigest $ storedRef req
     let hitems =
@@ -942,11 +939,11 @@ setupChannel identity peer upid = do
             , AnnounceSelf $ refDigest $ storedRef $ idData identity
             ]
     let sendChannelRequest = do
-            sendToPeerPlain peer [ Acknowledged reqref, Rejected reqref ] $
-                TransportPacket (TransportHeader hitems) [storedRef req]
-            setPeerChannel peer $ ChannelOurRequest req
+            sendToConnPlain conn [ Acknowledged reqref, Rejected reqref ] $
+                TransportPacket (TransportHeader hitems) [ storedRef req ]
+            connSetChannel conn $ ChannelOurRequest req
     liftIO $ atomically $ do
-        getPeerChannel peer >>= \case
+        connGetChannel conn >>= \case
             ChannelCookieReceived -> sendChannelRequest
             ChannelCookieConfirmed -> sendChannelRequest
             _ -> return ()
@@ -958,13 +955,13 @@ handleChannelRequest peer conn identity req = do
             acceptChannelRequest identity upid (wrappedLoad req)
                 `onErrorInternal` liftIO (atomically $ dropPeerAddressFrom peer (connAddress conn) [ Rejected (refDigest req) ])
         liftIO $ atomically $ do
-            getPeerChannel peer >>= \case
+            connGetChannel conn >>= \case
                 ChannelPeerRequest wr | wrDigest wr == refDigest req -> do
-                    setPeerChannel peer $ ChannelOurAccept acc ch
+                    connSetChannel conn $ ChannelOurAccept acc ch
                     let accref = refDigest $ storedRef acc
                         header = TrChannelAccept accref
                         ackedBy = [ Acknowledged accref, Rejected accref ]
-                    sendToPeerPlain peer ackedBy $ TransportPacket (TransportHeader [header]) $ concat
+                    sendToConnPlain conn ackedBy $ TransportPacket (TransportHeader [header]) $ concat
                         [ [ storedRef $ acc ]
                         , [ storedRef $ signedData $ fromStored acc ]
                         , [ storedRef $ caKey $ fromStored $ signedData $ fromStored acc ]
@@ -983,22 +980,22 @@ handleChannelAccept identity accref = do
                     ch <- acceptedChannel identity upid (wrappedLoad acc)
                         `onErrorInternal` liftIO (atomically $ dropPeerAddressFrom peer (connAddress conn) [])
                     liftIO $ atomically $ do
-                        sendToPeerS peer [] $ TransportPacket (TransportHeader [Acknowledged $ refDigest accref]) []
-                        finalizedChannel peer ch identity
+                        sendToConnS conn [] $ TransportPacket (TransportHeader [Acknowledged $ refDigest accref]) []
+                        finalizedChannel peer conn ch identity
 
                 Left dgst -> throwOtherError $ "missing accept data " ++ BC.unpack (showRefDigest dgst)
 
 
-finalizedChannel :: Peer -> Channel -> UnifiedIdentity -> STM ()
-finalizedChannel peer@Peer {..} ch self = do
-    setPeerChannel peer $ ChannelEstablished ch
+finalizedChannel :: Peer -> Connection PeerAddress -> Channel -> UnifiedIdentity -> STM ()
+finalizedChannel peer@Peer {..} conn ch self = do
+    connSetChannel conn $ ChannelEstablished ch
 
     -- Identity update
     writeTQueue (serverIOActions peerServer_) $ liftIO $ atomically $ do
         let selfRef = refDigest $ storedRef $ idExtData $ self
             updateRefs = selfRef : map (refDigest . storedRef) (idUpdates self)
             ackedBy = concat [[ Acknowledged r, Rejected r, DataRequest r ] | r <- updateRefs ]
-        sendToPeerS peer ackedBy $ flip TransportPacket [] $ TransportHeader $ map AnnounceUpdate updateRefs
+        sendToConnS conn ackedBy $ flip TransportPacket [] $ TransportHeader $ map AnnounceUpdate updateRefs
 
     -- Notify services about new peer
     readPeerVar peerIdentityVar peer >>= \case
@@ -1014,8 +1011,11 @@ handleIdentityAnnounce self peer ref = liftIO $ atomically $ do
                 writePeerVar peerIdentityVar peer $ PeerIdentityFull pid
                 writeTChan (serverChanPeer $ peerServer peer) peer
                 act pid
-                writeTQueue (serverIOActions $ peerServer peer) $ do
-                    setupChannel self peer pid
+                readPeerVar peerState peer >>= \case
+                    PeerConnected c cs _ -> forM_ (c : cs) $ \conn -> do
+                        writeTQueue (serverIOActions $ peerServer peer) $ do
+                            setupChannel self peer conn pid
+                    _ -> return ()
             Nothing -> return ()
 
     readPeerVar peerIdentityVar peer >>= \case
@@ -1236,18 +1236,30 @@ sendToPeerList peer parts = do
             atomically $ writeTQueue (serverErrorLog $ peerServer peer) $
                 "failed to prepare packet to " <> show paddr <> ": " <> err
 
-sendToPeerS' :: SecurityRequirement -> Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
+sendToPeerS' :: SecurityRequirement -> Peer -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
 sendToPeerS' secure peer ackedBy packet = do
     readPeerVar peerState peer >>= \case
         PeerInit a as xs -> writePeerVar peerState peer $ PeerInit a as $ ( secure, packet, ackedBy ) : xs
-        PeerConnected conn _ _ -> writeFlow (connData conn) ( secure, packet, ackedBy )
+        PeerConnected conn _ _ -> sendToConnS' secure conn ackedBy packet
         PeerDropped {} -> return ()
 
-sendToPeerS :: Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
+sendToConnS' :: SecurityRequirement -> Connection PeerAddress -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
+sendToConnS' secure conn ackedBy packet = do
+    connGetChannel conn >>= \case
+        ChannelClosed -> return ()
+        _ -> writeFlow (connData conn) ( secure, packet, ackedBy )
+
+sendToPeerS :: Peer -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
 sendToPeerS = sendToPeerS' EncryptedOnly
 
-sendToPeerPlain :: Peer -> [TransportHeaderItem] -> TransportPacket Ref -> STM ()
+sendToConnS :: Connection PeerAddress -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
+sendToConnS = sendToConnS' EncryptedOnly
+
+sendToPeerPlain :: Peer -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
 sendToPeerPlain = sendToPeerS' PlaintextAllowed
+
+sendToConnPlain :: Connection PeerAddress -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
+sendToConnPlain = sendToConnS' PlaintextAllowed
 
 sendToPeerWith :: forall s m e. (Service s, MonadIO m, MonadError e m, FromErebosError e) => Peer -> (ServiceState s -> ExceptT ErebosError IO (Maybe s, ServiceState s)) -> m ()
 sendToPeerWith peer fobj = do
