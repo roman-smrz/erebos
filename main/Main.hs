@@ -1156,11 +1156,9 @@ cmdDetails :: Command
 cmdDetails = do
     getSelectedOrManualContext >>= \case
         SelectedPeer peer -> do
-            paddr <- getPeerAddress peer
-            cmdPutStrLn $ plainText $ T.unlines
-                [ "Network peer:"
-                , "  " <> T.pack (show paddr)
-                ]
+            paddrs <- getPeerAddresses peer
+            cmdPutStrLn $ plainText $ T.unlines $
+                "Network peer:" : map (("  " <>) . T.pack . show) paddrs
             getPeerIdentity peer >>= \case
                 PeerIdentityUnknown _ -> do
                     cmdPutStrLn $ "unknown identity"
