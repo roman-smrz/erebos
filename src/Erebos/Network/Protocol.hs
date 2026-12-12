@@ -849,9 +849,11 @@ generateCookieHeaders Connection {..} ch = catMaybes <$> sequence [ echoHeader, 
   where
     echoHeader = fmap CookieEcho <$> atomically (readTVar cCookie)
     setHeader = case ch of
-        ChannelCookieWait {} -> Just . CookieSet <$> createCookie cGlobalState cAddress
-        ChannelCookieReceived {} -> Just . CookieSet <$> createCookie cGlobalState cAddress
+        ChannelCookieWait {} -> addCookie
+        ChannelCookieReceived {} -> addCookie
+        ChannelOurRequest {} -> addCookie
         _ -> return Nothing
+    addCookie = Just . CookieSet <$> createCookie cGlobalState cAddress
 
 createCookie :: GlobalState addr -> addr -> IO Cookie
 createCookie GlobalState {..} addr = do

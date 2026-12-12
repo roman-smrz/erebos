@@ -2,6 +2,7 @@
 
 module Erebos.Network.Address (
     InetAddress(..),
+    mapSockAddrToIPv6,
     inetFromSockAddr,
     inetToSockAddr,
     makeLocalhostAddress,
@@ -77,6 +78,16 @@ data InetAddress
     deriving (Eq, Ord, Show, Read)
 
 #endif
+
+
+mapSockAddrToIPv6 :: SockAddr -> SockAddr
+mapSockAddrToIPv6 saddr
+#ifdef ENABLE_SOCKETS
+    | Just (IP.IPv4 ipv4, port) <- IP.fromSockAddr saddr
+    = IP.toSockAddr ( IP.IPv6 $ IP.toIPv6w ( 0, 0, 0xffff, IP.fromIPv4w ipv4 ), port )
+#endif
+    | otherwise
+    = saddr
 
 
 inetFromSockAddr :: SockAddr -> Maybe ( InetAddress, PortNumber )

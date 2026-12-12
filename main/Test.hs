@@ -82,6 +82,8 @@ data RunningServer = RunningServer
 data TestPeer = TestPeer
     { tpIndex :: Int
     , tpPeer :: Peer
+    , tpLastAddress :: MVar (Maybe PeerAddress)
+    , tpLastIdentity :: MVar (Maybe UnifiedIdentity)
     , tpStreamReaders :: MVar [ (Int, StreamReader ) ]
     , tpStreamWriters :: MVar [ (Int, StreamWriter ) ]
     }
@@ -337,6 +339,7 @@ commands =
     , ( "stop-server", cmdStopServer )
     , ( "peer-add", cmdPeerAdd )
     , ( "peer-drop", cmdPeerDrop )
+    , ( "peer-drop-addr", cmdPeerDropAddr )
     , ( "peer-list", cmdPeerList )
     , ( "peer-get-by-addr", cmdPeerGetByAddr )
     , ( "test-message-send", cmdTestMessageSend )
@@ -651,6 +654,7 @@ cmdStartServer = do
                 | name == "services" -> second ( map splitServiceParams (T.splitOn "," value) ++ ) (parseParams rest)
             (name : rest)
                 | name == "test-log" -> first (\o -> o { serverTestLog = True }) (parseParams rest)
+                | name == "silent" -> first (\o -> o { serverLocalDiscovery = False }) (parseParams rest)
                 | otherwise -> parseParams rest
             _ -> ( defaultServerOptions { serverErrorPrefix = "server-error-message " }, [] )
 
@@ -719,16 +723,27 @@ cmdStartServer = do
         peer <- getNextPeerChange rsServer
 
         let printPeer TestPeer {..} = do
-                params <- getPeerIdentity tpPeer >>= \case
+                paddr <- getPeerAddress tpPeer
+                modifyMVar_ tpLastAddress $ \laddr -> if
+                    | laddr == Just paddr -> return laddr
+                    | otherwise -> do
+                        outLine out $ unwords $ [ "peer", show tpIndex, "addr", show paddr ]
+                        return $ Just paddr
+
+                getPeerIdentity tpPeer >>= \case
                     PeerIdentityFull pid -> do
-                        return $ ("id":) $ map (maybe "<unnamed>" T.unpack . idName) (unfoldOwners pid)
-                    _ -> do
-                        paddr <- getPeerAddress tpPeer
-                        return $ [ "addr", show paddr ]
-                outLine out $ unwords $ [ "peer", show tpIndex ] ++ params
+                        modifyMVar_ tpLastIdentity $ \lid -> if
+                            | lid == Just pid -> return lid
+                            | otherwise -> do
+                                outLine out $ unwords $ [ "peer", show tpIndex, "id" ] ++
+                                    map (maybe "<unnamed>" T.unpack . idName) (unfoldOwners pid)
+                                return $ Just pid
+                    _ -> return ()
 
             update ( tpIndex, [] ) = do
                 tpPeer <- return peer
+                tpLastAddress <- newMVar Nothing
+                tpLastIdentity <- newMVar Nothing
                 tpStreamReaders <- newMVar []
                 tpStreamWriters <- newMVar []
                 let tp = TestPeer {..}
@@ -753,21 +768,35 @@ cmdStopServer = do
     modify $ \s -> s { tsServer = Nothing }
     cmdOut "stop-server-done"
 
+parsePeerAddress :: Text -> CommandM PeerAddress
+parsePeerAddress line = case T.words line of
+    [ host ] -> do
+        addr : _ <- liftIO $ getAddrInfo (Just $ defaultHints { addrSocketType = Datagram }) (Just $ T.unpack host) (Just $ show discoveryPort)
+        return $ DatagramAddress $ addrAddress addr
+    [ host, port ] -> do
+        addr : _ <- liftIO $ getAddrInfo (Just $ defaultHints { addrSocketType = Datagram }) (Just $ T.unpack host) (Just $ T.unpack port)
+        return $ DatagramAddress $ addrAddress addr
+    _ -> fail $ "invalid address: " <> show line
+
 cmdPeerAdd :: Command
 cmdPeerAdd = do
     Just RunningServer {..} <- gets tsServer
-    host:rest <- map T.unpack <$> asks tiParams
-
-    let port = case rest of [] -> show discoveryPort
-                            (p:_) -> p
-    addr:_ <- liftIO $ getAddrInfo (Just $ defaultHints { addrSocketType = Datagram }) (Just host) (Just port)
-    void $ liftIO $ serverPeer rsServer (addrAddress addr)
+    (a : as) <- asks tiParams >>= \case
+        "multiaddr" : _ -> mapM parsePeerAddress =<< getLines T.empty
+        params -> (: []) <$> parsePeerAddress (T.unwords params)
+    void $ liftIO $ serverPeerMultiaddr rsServer a as
 
 cmdPeerDrop :: Command
 cmdPeerDrop = do
-    [spidx] <- asks tiParams
+    [ spidx ] <- asks tiParams
     peer <- getPeer spidx
     liftIO $ dropPeer peer
+
+cmdPeerDropAddr :: Command
+cmdPeerDropAddr = do
+    Just RunningServer {..} <- gets tsServer
+    [ addr ] <- mapM parsePeerAddress =<< asks tiParams
+    liftIO $ dropPeerAddress rsServer addr
 
 cmdPeerList :: Command
 cmdPeerList = do

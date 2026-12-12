@@ -538,3 +538,45 @@ test ConnectToSelf:
     send "peer-add ${p2.node.ip}" to p1
     expect /peer 1 addr ${p2.node.ip} 29665/ from p1
     expect /peer 1 addr ${p1.node.ip} 29665/ from p2
+
+
+test ReconnectToSecondaryAddress:
+    node n1
+    node n2
+
+    local:
+        shell on n1:
+            ip addr add 192.168.0.1/24 dev ${n1.ifname}
+        shell on n2:
+            ip addr add 192.168.0.2/24 dev ${n2.ifname}
+    local:
+        shell on n1:
+            ip route get 192.168.0.2
+            ping 192.168.0.2 -c1
+
+    spawn as p1 on n1
+    spawn as p2 on n2
+
+    send "create-identity Device1" to p1
+    send "create-identity Device2" to p2
+
+    for p in [ p1, p2 ]:
+        with p:
+            expect /create-identity-done .*/
+            send "start-server silent"
+            expect /start-server-done/
+
+    send to p1:
+        "peer-add multiaddr"
+        "192.168.0.2"
+        (p2.node.ip)
+        ""
+    expect /peer 1 addr 192.168.0.2 29665/ from p1
+    expect /peer 1 addr 192.168.0.1 29665/ from p2
+    expect /peer 1 id Device2/ from p1
+    expect /peer 1 id Device1/ from p2
+
+    send to p1 "peer-drop-addr 192.168.0.2"
+
+    expect /peer 1 addr ${p2.node.ip} 29665/ from p1
+    expect /peer 2 addr ${p1.node.ip} 29665/ from p2

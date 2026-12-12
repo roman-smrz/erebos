@@ -22,6 +22,7 @@ module Erebos.Network (
 
     serverPeer,
     serverPeerCustom,
+    serverPeerMultiaddr,
     findPeer,
     dropPeer, dropPeerAddress,
     isPeerDropped,
@@ -47,9 +48,6 @@ import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Lazy qualified as BL
 import Data.Function
-#ifdef ENABLE_SOCKETS
-import Data.IP qualified as IP
-#endif
 import Data.List
 import Data.Map (Map)
 import Data.Map qualified as M
@@ -238,7 +236,7 @@ instance Show PeerAddress where
 instance Eq PeerAddress where
     CustomPeerAddress addr == CustomPeerAddress addr'
         | Just addr'' <- cast addr' = addr == addr''
-    DatagramAddress addr == DatagramAddress addr' = addr == addr'
+    DatagramAddress addr == DatagramAddress addr' = mapSockAddrToIPv6 addr == mapSockAddrToIPv6 addr'
     _                    == _                     = False
 
 instance Ord PeerAddress where
@@ -248,7 +246,8 @@ instance Ord PeerAddress where
     compare (CustomPeerAddress _   ) _                         = LT
     compare _                        (CustomPeerAddress _    ) = GT
 
-    compare (DatagramAddress addr) (DatagramAddress addr') = compare addr addr'
+    compare (DatagramAddress addr) (DatagramAddress addr') =
+        compare (mapSockAddrToIPv6 addr) (mapSockAddrToIPv6 addr')
 
 instance ProtocolAddressType PeerAddress where
     addrIsReliableTransport = \case
@@ -476,7 +475,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                             connClose conn
                                             return Nothing
                                     Nothing -> do
-                                        peer <- mkPeer server paddr
+                                        peer <- mkPeer server paddr []
                                         writeTVar (peerState peer) (PeerConnected conn [] [])
                                         writeTVar serverPeers $ peer : pvalue
                                         return (Just peer)
@@ -484,15 +483,23 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                             forM_ mbPeer $ \peer -> do
                                 case mbpid of
                                     Just dgst -> do
-                                        identity <- readMVar serverIdentity_
+                                        self <- readMVar serverIdentity_
                                         atomically $ runPacketHandler False peer conn $ do
-                                            wref <- newWaitingRef dgst $ handleIdentityAnnounce identity peer
                                             readTVarP (peerIdentityVar peer) >>= \case
                                                 PeerIdentityUnknown idwait -> do
-                                                    addHeader $ AnnounceSelf $ refDigest $ storedRef $ idData identity
+                                                    wref <- newWaitingRef dgst $ handleIdentityAnnounce self peer
+                                                    addHeader $ AnnounceSelf $ refDigest $ storedRef $ idData self
                                                     writeTVarP (peerIdentityVar peer) $ PeerIdentityRef wref idwait
                                                     liftSTM $ writeTChan serverChanPeer peer
-                                                _ -> return ()
+
+                                                PeerIdentityRef wref _ -> do
+                                                    addHeader $ AnnounceSelf $ refDigest $ storedRef $ idData self
+                                                    addHeader $ DataRequest (refDigest $ wrefPartial wref)
+
+                                                PeerIdentityFull pid -> do
+                                                    liftSTM $ writeTQueue serverIOActions $ do
+                                                        setupChannel self peer pid
+
                                     Nothing -> return ()
 
                                 let peerLoop = readFlowIO (connData conn) >>= \case
@@ -511,7 +518,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                 peerLoop
 
                     ReceivedAnnounce addr _ -> do
-                        void $ serverPeer' server addr
+                        void $ serverPeer' server addr []
 
             erebosNetworkProtocol (headLocalIdentity serverOrigHead) logd logt protocolRawPath protocolControlFlow
 
@@ -1011,9 +1018,9 @@ receivedFromCustomAddress :: PeerAddressType addr => Server -> addr -> ByteStrin
 receivedFromCustomAddress Server {..} addr msg = do
     writeFlowIO serverRawPath ( CustomPeerAddress addr, msg )
 
-mkPeer :: Server -> PeerAddress -> STM Peer
-mkPeer peerServer_ paddr = do
-    peerState <- newTVar (PeerInit paddr [] [])
+mkPeer :: Server -> PeerAddress -> [ PeerAddress ] -> STM Peer
+mkPeer peerServer_ paddr paddrs = do
+    peerState <- newTVar (PeerInit paddr paddrs [])
     peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
     peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
     peerInStorage <- unsafeIOToSTM $ derivePartialStorage peerStorage_
@@ -1022,30 +1029,30 @@ mkPeer peerServer_ paddr = do
     return Peer {..}
 
 serverPeer :: Server -> SockAddr -> IO Peer
-serverPeer server paddr = do
-#ifdef ENABLE_SOCKETS
-    let paddr' = case IP.fromSockAddr paddr of
-            Just (IP.IPv4 ipv4, port)
-                -> IP.toSockAddr (IP.IPv6 $ IP.toIPv6w (0, 0, 0xffff, IP.fromIPv4w ipv4), port)
-            _   -> paddr
-    serverPeer' server (DatagramAddress paddr')
-#else
-    case paddr of {}
-#endif
+serverPeer server paddr = serverPeer' server (DatagramAddress paddr) []
 
 serverPeerCustom :: PeerAddressType addr => Server -> addr -> IO Peer
-serverPeerCustom server addr = serverPeer' server (CustomPeerAddress addr)
+serverPeerCustom server addr = serverPeer' server (CustomPeerAddress addr) []
 
-serverPeer' :: Server -> PeerAddress -> IO Peer
-serverPeer' server paddr = atomically $ do
+serverPeerMultiaddr :: Server -> PeerAddress -> [ PeerAddress ] -> IO Peer
+serverPeerMultiaddr = serverPeer'
+
+serverPeer' :: Server -> PeerAddress -> [ PeerAddress ] -> IO Peer
+serverPeer' server paddr paddrs = atomically $ do
+    let paddr' = mapToIPv6 paddr
+        paddrs' = map mapToIPv6 paddrs
     readTVar (serverPeers server) >>= \pvalue -> do
-        findM (peerHasAddress paddr) pvalue >>= \case
+        findM (peerHasAddress paddr') pvalue >>= \case
             Just peer -> return peer
             Nothing -> do
-                peer <- mkPeer server paddr
+                peer <- mkPeer server paddr' paddrs'
                 writeTVar (serverPeers server) $ peer : pvalue
-                writeFlow (serverControlFlow server) (RequestConnection paddr)
+                writeFlow (serverControlFlow server) (RequestConnection paddr')
                 return peer
+  where
+    mapToIPv6 = \case
+        (DatagramAddress saddr) -> DatagramAddress $ mapSockAddrToIPv6 saddr
+        pa -> pa
 
 findPeer :: Server -> (Peer -> IO Bool) -> IO (Maybe Peer)
 findPeer server test = helper =<< atomically (readTVar (serverPeers server))
@@ -1103,6 +1110,13 @@ dropPeerAddressFrom peer paddr = do
                 connClose c
                 writeTVar (peerState peer) $ PeerConnected c' cs' addrs
                 writeTChan (serverChanPeer (peerServer peer)) peer
+
+            | connAddress c == paddr
+            , a' : as' <- addrs
+            -> do
+                connClose c
+                writeTVar (peerState peer) $ PeerInit a' as' []
+                writeFlow (serverControlFlow (peerServer peer)) (RequestConnection a')
 
             | connAddress c == paddr
             -> dropPeerSTM peer
