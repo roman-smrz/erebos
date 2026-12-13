@@ -305,13 +305,14 @@ newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler Waiti
 newWaitingRef dgst act = do
     peer <- gets phPeer
     prefs <- gets phRequestRefs
-    liftSTM $ newWaitingRefSTM peer prefs dgst act
+    liftSTM $ newWaitingRefSTM peer prefs dgst maxBound $ \case
+        DataRequestFulfilled ref -> act ref
+        _                        -> return ()
 
-newWaitingRefSTM :: Peer -> [ PartialRef ] -> RefDigest -> (Ref -> WaitingRefCallback) -> STM WaitingRef
-newWaitingRefSTM peer@Peer {..} prefs dgst act = do
-    let cb (DataRequestFulfilled ref) = act ref
-        cb _                          = return ()
-    wref <- WaitingRef peerStorage_ peerInStorage dgst maxBound cb <$> newTVar (Left [])
+newWaitingRefSTM :: Peer -> [ PartialRef ] -> RefDigest -> Word64 -> (DataRequestResult -> WaitingRefCallback) -> STM WaitingRef
+newWaitingRefSTM peer prefs dgst bound cb = do
+    pst <- unsafeIOToSTM $ derivePartialStorage (peerStorage peer)
+    wref <- WaitingRef (peerStorage peer) pst dgst bound cb <$> newTVar (Left [])
     putPeerVar peerWaitingRefs peer . (wref :) =<< takePeerVar peerWaitingRefs peer
     writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef prefs )
     return wref
@@ -1393,11 +1394,9 @@ modifyServiceGlobalState server proxy f = do
 
 
 requestDataFromPeer :: MonadIO m => Peer -> RefDigest -> Word64 -> (DataRequestResult -> ExceptT ErebosError IO ()) -> m ()
-requestDataFromPeer peer@Peer {..} dgst bound callback = do
+requestDataFromPeer peer dgst bound callback = do
     liftIO $ atomically $ do
-        wref <- WaitingRef peerStorage_ peerInStorage dgst bound callback <$> newTVar (Left [])
-        putPeerVar peerWaitingRefs peer . (wref :) =<< takePeerVar peerWaitingRefs peer
-        writeTQueue (serverDataResponse peerServer_) ( peer, AddedWaitingRef [] )
+        void $ newWaitingRefSTM peer [] dgst bound callback
 
 
 -- Control.Monad.Except.onError is available only since mtl-2.3.2
