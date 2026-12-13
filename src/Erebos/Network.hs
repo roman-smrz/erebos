@@ -297,22 +297,23 @@ lookupNewStreams [] = []
 
 
 data ReceivedDataResponse
-    = AddedWaitingRef
+    = AddedWaitingRef [ PartialRef ]
     | ReceivedDataResponse (Connection PeerAddress) PartialRef
     | ReceivedRejected (Connection PeerAddress) RefDigest
 
 newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler WaitingRef
 newWaitingRef dgst act = do
     peer <- gets phPeer
-    liftSTM $ newWaitingRefSTM peer dgst act
+    prefs <- gets phRequestRefs
+    liftSTM $ newWaitingRefSTM peer prefs dgst act
 
-newWaitingRefSTM :: Peer -> RefDigest -> (Ref -> WaitingRefCallback) -> STM WaitingRef
-newWaitingRefSTM peer@Peer {..} dgst act = do
+newWaitingRefSTM :: Peer -> [ PartialRef ] -> RefDigest -> (Ref -> WaitingRefCallback) -> STM WaitingRef
+newWaitingRefSTM peer@Peer {..} prefs dgst act = do
     let cb (DataRequestFulfilled ref) = act ref
         cb _                          = return ()
-    wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) maxBound cb <$> newTVar (Left [])
+    wref <- WaitingRef peerStorage_ peerInStorage dgst maxBound cb <$> newTVar (Left [])
     putPeerVar peerWaitingRefs peer . (wref :) =<< takePeerVar peerWaitingRefs peer
-    writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef )
+    writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef prefs )
     return wref
 
 completeDataRequest :: Server -> WaitingRef -> DataRequestResult -> IO ()
@@ -502,7 +503,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                 case mbpid of
                                     Just dgst -> do
                                         self <- readMVar serverIdentity_
-                                        atomically $ runPacketHandler False peer conn $ do
+                                        atomically $ runPacketHandler False peer conn [] $ do
                                             readPeerVarP peerIdentityVar peer >>= \case
                                                 PeerIdentityUnknown idwait -> do
                                                     wref <- newWaitingRef dgst $ handleIdentityAnnounce self peer
@@ -512,7 +513,7 @@ startServer serverOptions serverOrigHead logd' serverServices = do
 
                                                 PeerIdentityRef wref _ -> do
                                                     addHeader $ AnnounceSelf $ refDigest $ storedRef $ idData self
-                                                    addHeader $ DataRequest (refDigest $ wrefPartial wref)
+                                                    addHeader $ DataRequest $ wrefDigest wref
 
                                                 PeerIdentityFull pid -> do
                                                     liftSTM $ writeTQueue serverIOActions $ do
@@ -521,11 +522,12 @@ startServer serverOptions serverOrigHead logd' serverServices = do
                                     Nothing -> return ()
 
                                 let peerLoop = readFlowIO (connData conn) >>= \case
-                                        Just (secure, TransportPacket header objs) -> do
-                                            prefs <- forM objs $ storeObject $ peerInStorage peer
+                                        Just ( secure, TransportPacket header objs ) -> do
+                                            pst <- derivePartialStorage serverStorage
+                                            prefs <- forM objs $ storeObject pst
                                             identity <- readMVar serverIdentity_
                                             let svcs = map someServiceID serverServices
-                                            handlePacket conn identity secure peer chanSvc svcs header prefs
+                                            handlePacket conn identity secure peer chanSvc svcs header pst prefs
                                             peerLoop
                                         Nothing -> do
                                             case paddr of
@@ -616,7 +618,7 @@ dataResponseWorker server = do
                         | otherwise
                         = do
                             let spref = case npref of
-                                    AddedWaitingRef -> "added"
+                                    AddedWaitingRef _ -> "added"
                                     ReceivedDataResponse _ pref -> "received " <> show (refDigest pref)
                                     ReceivedRejected _ dgst -> "rejected " <> show dgst
                             atomically $ writeTQueue (serverErrorLog server) $
@@ -624,12 +626,15 @@ dataResponseWorker server = do
                             completeDataRequest server wr DataRequestFailed
                             return ( Nothing, [] )
 
-                let tryCopy pfilter = atomically (readTVar wrefStatus) >>= \case
+                let tryCopy prefs pfilter = atomically (readTVar wrefStatus) >>= \case
                         Left ds -> case pfilter ds of
-                            [] -> copyRef wrefStorage wrefPartial >>= \case
+                            [] -> copyRef wrefStorage (partialRefFromDigest wrefInStorage wrefDigest) >>= \case
                                 Right ref -> do
                                     completeDataRequest server wr $ DataRequestFulfilled ref
                                     return ( Nothing, [] )
+                                Left dgst | ( pref : _, prefs' ) <- partition ((dgst ==) . refDigest) prefs -> do
+                                    Right _ <- copyRef wrefInStorage pref
+                                    tryCopy prefs' pfilter
                                 Left dgst -> do
                                     atomically (writeTVar wrefStatus $ Left [ dgst ])
                                     return ( Just wr, [ dgst ] )
@@ -640,8 +645,10 @@ dataResponseWorker server = do
 
                 handle handler $ do
                     case npref of
-                        AddedWaitingRef -> tryCopy id
-                        ReceivedDataResponse _ pref -> tryCopy (filter $ (refDigest pref /=))
+                        AddedWaitingRef prefs -> do
+                            tryCopy prefs id
+                        ReceivedDataResponse _ pref -> do
+                            tryCopy [ pref ] (filter $ (refDigest pref /=))
                         ReceivedRejected _ dgst -> do
                             atomically (readTVar wrefStatus) >>= \case
                                 Left ds
@@ -672,12 +679,20 @@ newtype PacketHandler a = PacketHandler { unPacketHandler :: StateT PacketHandle
 instance MonadFail PacketHandler where
     fail = throwError
 
-runPacketHandler :: Bool -> Peer -> Connection PeerAddress -> PacketHandler () -> STM ()
-runPacketHandler secure peer@Peer {..} conn act = do
+runPacketHandler :: Bool -> Peer -> Connection PeerAddress -> [ PartialRef ] -> PacketHandler () -> STM ()
+runPacketHandler secure phPeer@Peer {..} phConnection phRequestRefs act = do
     let logd = writeTQueue $ serverErrorLog peerServer_
-    runExceptT (flip execStateT (PacketHandlerState peer conn [] [] [] Nothing False) $ unPacketHandler act) >>= \case
+        initial = PacketHandlerState
+            { phHead = []
+            , phAckedBy = []
+            , phBody = []
+            , phBodyStream = Nothing
+            , phPlaintextReply = False
+            , ..
+            }
+    runExceptT (flip execStateT initial $ unPacketHandler act) >>= \case
         Left err -> do
-            logd $ "Error in handling packet from " ++ show (connAddress conn) ++ ": " ++ err
+            logd $ "Error in handling packet from " ++ show (connAddress phConnection) ++ ": " ++ err
         Right ph -> do
             when (not $ null $ phHead ph) $ do
                 body <- case phBodyStream ph of
@@ -691,7 +706,7 @@ runPacketHandler secure peer@Peer {..} conn act = do
                                   (True, _) -> EncryptedOnly
                                   (False, False) -> PlaintextAllowed
                                   (False, True) -> PlaintextOnly
-                sendToConnS' secreq conn (phAckedBy ph) packet
+                sendToConnS' secreq phConnection (phAckedBy ph) packet
 
 liftSTM :: STM a -> PacketHandler a
 liftSTM = PacketHandler . lift . lift
@@ -705,6 +720,7 @@ writePeerVarP sel peer = liftSTM . writePeerVar sel peer
 data PacketHandlerState = PacketHandlerState
     { phPeer :: Peer
     , phConnection :: Connection PeerAddress
+    , phRequestRefs :: [ PartialRef ]
     , phHead :: [ TransportHeaderItem ]
     , phAckedBy :: [ TransportHeaderItem ]
     , phBody :: [ Ref ]
@@ -754,8 +770,8 @@ appendDistinct x [] = [x]
 
 handlePacket :: Connection PeerAddress -> UnifiedIdentity -> Bool
     -> Peer -> TQueue ( Peer, PeerAddress, ServiceID, Ref, [ RawStreamReader ] ) -> [ ServiceID ]
-    -> TransportHeader -> [ PartialRef ] -> IO ()
-handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) prefs = atomically $ do
+    -> TransportHeader -> PartialStorage -> [ PartialRef ] -> IO ()
+handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pst prefs = atomically $ do
     let paddr = connAddress conn
     let server = peerServer peer
     ochannel <- connGetChannel conn
@@ -769,7 +785,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                    _                      -> []
             ]
 
-    runPacketHandler secure peer conn $ do
+    runPacketHandler secure peer conn prefs $ do
         let logd = liftSTM . writeTQueue (serverErrorLog server)
         forM_ headers $ \case
             Acknowledged dgst -> do
@@ -833,12 +849,12 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
                 | streamNumber : _ <- lookupNewStreams headers -> do
                     streamReader <- acceptStream streamNumber
                     liftSTM $ writeTQueue (serverIOActions server) $ void $ liftIO $ forkIO $ do
-                        (runExcept <$> readObjectsFromStream (peerInStorage peer) streamReader) >>= \case
+                        (runExcept <$> readObjectsFromStream pst streamReader) >>= \case
                             Left err -> atomically $ writeTQueue (serverErrorLog server) $
                                 "failed to receive object from stream: " <> showErebosError err
                             Right objs -> do
                                 forM_ objs $ \obj -> do
-                                    pref <- storeObject (peerInStorage peer) obj
+                                    pref <- storeObject pst obj
                                     atomically $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse conn pref )
 
                 | otherwise -> throwError $ "mismatched data response " ++ show dgst
@@ -892,7 +908,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) pr
 
             TrChannelAccept dgst -> do
                 let process = do
-                        handleChannelAccept identity $ partialRefFromDigest (peerInStorage peer) dgst
+                        handleChannelAccept identity $ partialRefFromDigest pst dgst
                     reject = addHeader $ Rejected dgst
                 liftSTM (connGetChannel conn) >>= \case
                     ChannelNone {} -> reject
@@ -1379,9 +1395,9 @@ modifyServiceGlobalState server proxy f = do
 requestDataFromPeer :: MonadIO m => Peer -> RefDigest -> Word64 -> (DataRequestResult -> ExceptT ErebosError IO ()) -> m ()
 requestDataFromPeer peer@Peer {..} dgst bound callback = do
     liftIO $ atomically $ do
-        wref <- WaitingRef peerStorage_ (partialRefFromDigest peerInStorage dgst) bound callback <$> newTVar (Left [])
+        wref <- WaitingRef peerStorage_ peerInStorage dgst bound callback <$> newTVar (Left [])
         putPeerVar peerWaitingRefs peer . (wref :) =<< takePeerVar peerWaitingRefs peer
-        writeTQueue (serverDataResponse peerServer_) ( peer, AddedWaitingRef )
+        writeTQueue (serverDataResponse peerServer_) ( peer, AddedWaitingRef [] )
 
 
 -- Control.Monad.Except.onError is available only since mtl-2.3.2

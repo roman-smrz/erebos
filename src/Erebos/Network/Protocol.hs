@@ -519,7 +519,8 @@ writeByteStringToStream stream = go 0
 
 data WaitingRef = WaitingRef
     { wrefStorage :: Storage
-    , wrefPartial :: PartialRef
+    , wrefInStorage :: PartialStorage
+    , wrefDigest :: RefDigest
     , wrefBound :: Word64
     , wrefAction :: DataRequestResult -> WaitingRefCallback
     , wrefStatus :: TVar (Either [ RefDigest ] DataRequestResult)
@@ -534,7 +535,7 @@ data DataRequestResult
 type WaitingRefCallback = ExceptT ErebosError IO ()
 
 wrDigest :: WaitingRef -> RefDigest
-wrDigest = refDigest . wrefPartial
+wrDigest = wrefDigest
 
 
 data ChannelState = ChannelNone
