@@ -214,17 +214,22 @@ class (Traversable compl, Monad compl, Typeable compl) => StorageCompleteness co
     type LoadResult compl a :: Type
     returnLoadResult :: compl a -> LoadResult compl a
     unsafeLoadBytes :: Storage' compl -> RefDigest -> IO (compl BL.ByteString)
+    onLoadFail :: compl a -> Maybe b -> (a -> IO (compl b)) -> IO (compl b)
 
 instance StorageCompleteness Complete where
     type LoadResult Complete a = a
     returnLoadResult = runIdentity
     unsafeLoadBytes st dgst = maybe (error $ "Ref not found in complete storage: "++show dgst) Identity
         <$> ioLoadBytesFromStorage st dgst
+    onLoadFail (Identity x) _ f = f x
 
 instance StorageCompleteness Partial where
     type LoadResult Partial a = Either RefDigest a
     returnLoadResult = id
     unsafeLoadBytes st dgst = maybe (Left dgst) Right <$> ioLoadBytesFromStorage st dgst
+    onLoadFail (Right x) _ f = f x
+    onLoadFail (Left e) Nothing _ = return (Left e)
+    onLoadFail _ (Just x) _ = return (return x)
 
 ioLoadBytesFromStorage :: Storage' c -> RefDigest -> IO (Maybe BL.ByteString)
 ioLoadBytesFromStorage Storage {..} dgst =

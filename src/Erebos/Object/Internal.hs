@@ -69,6 +69,7 @@ import Data.Time.Calendar
 import Data.Time.Clock
 import Data.Time.Format
 import Data.Time.LocalTime
+import Data.Typeable
 import Data.Word
 
 import System.IO.Unsafe
@@ -131,11 +132,19 @@ readRef s b =
          Just dgst -> refFromDigest s dgst
 
 copyRef' :: forall c c'. (StorageCompleteness c, StorageCompleteness c') => Storage' c' -> Ref' c -> IO (c (Ref' c'))
-copyRef' st ref'@(Ref _ dgst) = refFromDigest st dgst >>= \case Just ref -> return $ return ref
-                                                                Nothing  -> doCopy
-    where doCopy = do mbobj' <- ioLoadObject ref'
-                      mbobj <- sequence $ copyObject' st <$> mbobj'
-                      sequence $ unsafeStoreObject st <$> join mbobj
+copyRef' st ref'@(Ref _ dgst) = do
+    refFromDigest st dgst >>= \case
+        Just ref -> return $ return ref
+        Nothing  -> doCopy
+  where
+    doCopy = do
+        mbobj' <- ioLoadObject ref'
+        let mbPartial
+                | Just (Refl :: c' :~: Partial) <- eqT = Just (Ref st dgst)
+                | otherwise = Nothing
+        onLoadFail mbobj' mbPartial $ \obj' -> do
+            mbobj <- copyObject' st obj'
+            sequence $ unsafeStoreObject st <$> mbobj
 
 copyRecItem' :: forall c c'. (StorageCompleteness c, StorageCompleteness c') => Storage' c' -> RecItem' c -> IO (c (RecItem' c'))
 copyRecItem' st = \case
