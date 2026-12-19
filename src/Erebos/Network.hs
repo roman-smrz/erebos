@@ -115,7 +115,7 @@ data Server = Server
 #endif
     , serverRawPath :: SymFlow ( PeerAddress, BC.ByteString )
     , serverControlFlow :: Flow (ControlMessage PeerAddress) (ControlRequest PeerAddress)
-    , serverDataResponse :: TQueue ( Peer, ReceivedDataResponse )
+    , serverDataResponse :: TQueue ( Peer, Connection PeerAddress, ReceivedDataResponse )
     , serverIOActions :: TQueue (ExceptT ErebosError IO ())
     , serverServices :: [ SomeService ]
     , serverServiceStates :: TMVar (Map ServiceID SomeServiceGlobalState)
@@ -297,23 +297,24 @@ lookupNewStreams [] = []
 
 data ReceivedDataResponse
     = AddedWaitingRef [ PartialRef ]
-    | ReceivedDataResponse (Connection PeerAddress) PartialRef
-    | ReceivedRejected (Connection PeerAddress) RefDigest
+    | ReceivedDataResponse PartialRef
+    | ReceivedRejected RefDigest
 
 newWaitingRef :: RefDigest -> (Ref -> WaitingRefCallback) -> PacketHandler WaitingRef
 newWaitingRef dgst act = do
     peer <- gets phPeer
+    conn <- gets phConnection
     prefs <- gets phRequestRefs
-    liftSTM $ newWaitingRefSTM peer prefs dgst maxBound $ \case
+    liftSTM $ newWaitingRefSTM peer conn prefs dgst maxBound $ \case
         DataRequestFulfilled ref -> act ref
         _                        -> return ()
 
-newWaitingRefSTM :: Peer -> [ PartialRef ] -> RefDigest -> Word64 -> (DataRequestResult -> WaitingRefCallback) -> STM WaitingRef
-newWaitingRefSTM peer prefs dgst bound cb = do
+newWaitingRefSTM :: Peer -> Connection PeerAddress -> [ PartialRef ] -> RefDigest -> Word64 -> (DataRequestResult -> WaitingRefCallback) -> STM WaitingRef
+newWaitingRefSTM peer conn prefs dgst bound cb = do
     pst <- unsafeIOToSTM $ derivePartialStorage (peerStorage peer)
     wref <- WaitingRef (peerStorage peer) pst dgst bound cb <$> newTVar (Left [])
     putPeerVar peerWaitingRefs peer . (wref :) =<< takePeerVar peerWaitingRefs peer
-    writeTQueue (serverDataResponse $ peerServer peer) ( peer, AddedWaitingRef prefs )
+    writeTQueue (serverDataResponse $ peerServer peer) ( peer, conn, AddedWaitingRef prefs )
     return wref
 
 completeDataRequest :: Server -> WaitingRef -> DataRequestResult -> IO ()
@@ -606,7 +607,7 @@ stopServer server@Server {..} = do
 
 dataResponseWorker :: Server -> IO ()
 dataResponseWorker server = do
-    ( peer, npref ) <- atomically (readTQueue $ serverDataResponse server)
+    ( peer, conn, npref ) <- atomically (readTQueue $ serverDataResponse server)
     mask $ \restore -> do
         wait <- atomically $ takePeerVar peerWaitingRefs peer
         let putBack = atomically . putPeerVar peerWaitingRefs peer
@@ -620,8 +621,8 @@ dataResponseWorker server = do
                         = do
                             let spref = case npref of
                                     AddedWaitingRef _ -> "added"
-                                    ReceivedDataResponse _ pref -> "received " <> show (refDigest pref)
-                                    ReceivedRejected _ dgst -> "rejected " <> show dgst
+                                    ReceivedDataResponse pref -> "received " <> show (refDigest pref)
+                                    ReceivedRejected dgst -> "rejected " <> show dgst
                             atomically $ writeTQueue (serverErrorLog server) $
                                 "data response " <> spref <> " for " <> (show $ wrDigest wr) <> ": " <> show e
                             completeDataRequest server wr DataRequestFailed
@@ -648,9 +649,9 @@ dataResponseWorker server = do
                     case npref of
                         AddedWaitingRef prefs -> do
                             tryCopy prefs id
-                        ReceivedDataResponse _ pref -> do
+                        ReceivedDataResponse pref -> do
                             tryCopy [ pref ] (filter $ (refDigest pref /=))
-                        ReceivedRejected _ dgst -> do
+                        ReceivedRejected dgst -> do
                             atomically (readTVar wrefStatus) >>= \case
                                 Left ds
                                     | dgst `elem` ds -> do
@@ -667,11 +668,8 @@ dataResponseWorker server = do
         when (not $ null reqs) $ do
             let packet = TransportPacket (TransportHeader $ map DataRequest reqs) []
                 ackedBy = concat [ [ Rejected r, DataResponse r ] | r <- reqs ]
-            atomically $ case npref of
-                ReceivedDataResponse conn _ ->
-                    sendToConnPlain conn ackedBy packet
-                _ ->
-                    sendToPeerPlain peer ackedBy packet
+            atomically $ do
+                sendToConnPlain conn ackedBy packet
 
 
 newtype PacketHandler a = PacketHandler { unPacketHandler :: StateT PacketHandlerState (ExceptT String STM) a }
@@ -811,7 +809,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
 
                     _ -> do
                         logd $ "rejected by peer: " ++ show dgst
-                        liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedRejected conn dgst )
+                        liftSTM $ writeTQueue (serverDataResponse server) ( peer, conn, ReceivedRejected dgst )
 
             DataRequest dgst
                 | secure || dgst `elem` plaintextRefs -> do
@@ -844,7 +842,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
                 | Just pref <- find ((==dgst) . refDigest) prefs -> do
                     when (not secure) $ do
                         addHeader $ Acknowledged dgst
-                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse conn pref )
+                    liftSTM $ writeTQueue (serverDataResponse server) ( peer, conn, ReceivedDataResponse pref )
 
                 | streamNumber : _ <- lookupNewStreams headers -> do
                     streamReader <- acceptStream streamNumber
@@ -855,7 +853,7 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
                             Right objs -> do
                                 forM_ objs $ \obj -> do
                                     pref <- storeObject pst obj
-                                    atomically $ writeTQueue (serverDataResponse server) ( peer, ReceivedDataResponse conn pref )
+                                    atomically $ writeTQueue (serverDataResponse server) ( peer, conn, ReceivedDataResponse pref )
 
                 | otherwise -> throwError $ "mismatched data response " ++ show dgst
 
@@ -1275,9 +1273,6 @@ sendToPeerS = sendToPeerS' EncryptedOnly
 sendToConnS :: Connection PeerAddress -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
 sendToConnS = sendToConnS' EncryptedOnly
 
-sendToPeerPlain :: Peer -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
-sendToPeerPlain = sendToPeerS' PlaintextAllowed
-
 sendToConnPlain :: Connection PeerAddress -> [ TransportHeaderItem ] -> TransportPacket Ref -> STM ()
 sendToConnPlain = sendToConnS' PlaintextAllowed
 
@@ -1398,8 +1393,14 @@ modifyServiceGlobalState server proxy f = do
 
 requestDataFromPeer :: MonadIO m => Peer -> RefDigest -> Word64 -> (DataRequestResult -> ExceptT ErebosError IO ()) -> m ()
 requestDataFromPeer peer dgst bound callback = do
+    let Server {..} = peerServer peer
     liftIO $ atomically $ do
-        void $ newWaitingRefSTM peer [] dgst bound callback
+        readPeerVar peerState peer >>= \case
+            PeerConnected conn _ _ -> do
+                void $ newWaitingRefSTM peer conn [] dgst bound callback
+            _ -> do
+                writeTQueue serverErrorLog $ "can't request data without connection"
+                writeTQueue serverIOActions $ callback DataRequestFailed
 
 
 -- Control.Monad.Except.onError is available only since mtl-2.3.2
