@@ -163,7 +163,6 @@ servicePacketTracer = ServicePacketTracer
 data Peer = Peer
     { peerServer_ :: Server
     , peerStorage_ :: Storage
-    , peerInStorage :: PartialStorage
     , peerData :: TVar PeerData
     }
 
@@ -820,10 +819,9 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
                     when (not secure) keepPlaintextReply
 
                     emref <- liftSTM $ unsafeIOToSTM $
-                        copyRef (peerStorage peer) $
-                        partialRefFromDigest (peerInStorage peer) dgst
+                        refFromDigest (peerStorage peer) dgst
                     case emref of
-                        Right mref -> do
+                        Just mref -> do
                             addHeader $ DataResponse dgst
                             addAckedBy [ Acknowledged dgst, Rejected dgst ]
 
@@ -833,8 +831,8 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
 
                             addBody $ mref
 
-                        Left ds -> do
-                            logd $ "missing objects " <> show ds <> " for data request " ++ show dgst
+                        Nothing -> do
+                            logd $ "missing object for data request " ++ show dgst
                             addHeader $ Rejected dgst
 
                 | otherwise -> do
@@ -1080,7 +1078,6 @@ mkPeer peerServer_ paddr paddrs = do
     peerState <- newTVar (PeerInit paddr paddrs [])
     peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
     peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
-    peerInStorage <- unsafeIOToSTM $ derivePartialStorage peerStorage_
     peerServiceState <- newTMVar M.empty
     peerWaitingRefs <- newTMVar []
     peerData <- newTVar PeerData {..}
