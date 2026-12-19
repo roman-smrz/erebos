@@ -189,6 +189,40 @@ putPeerVar sel peer x = do
     dvar <- readTVar (peerData peer)
     putTMVar (sel dvar) x
 
+mergePeerWith :: Peer -> Peer -> STM ()
+mergePeerWith target source = do
+    sstates <- takePeerVar peerServiceState source
+    wrefs <- takePeerVar peerWaitingRefs source
+
+    pdata <- readTVar (peerData target)
+    targetState <- readTVar (peerState pdata)
+    sourceState <- readPeerVar peerState source
+    writeTVar (peerState pdata) =<< case ( targetState, sourceState ) of
+        ( PeerInit a as packets, PeerInit a' as' packets' ) -> do
+            return $ PeerInit a (as ++ a' : as') (packets ++ packets')
+        ( PeerInit a as packets, PeerConnected c' cs' as' ) -> do
+            writeFlowBulk (connData c') $ reverse packets
+            return $ PeerConnected c' cs' (a : as ++ as')
+
+        ( PeerConnected c cs as, PeerInit a' as' packets' ) -> do
+            writeFlowBulk (connData c) $ reverse packets'
+            return $ PeerConnected c cs (as ++ a' : as')
+        ( PeerConnected c cs as, PeerConnected c' cs' as' ) ->
+            return $ PeerConnected c (cs ++ c' : cs') (as ++ as')
+
+        ( cur, PeerDropped _ ) -> do
+            return cur
+        ( cur@(PeerDropped _), _) -> do
+            return cur
+
+    putTMVar (peerServiceState pdata) . (`M.union` sstates) =<<
+        takeTMVar (peerServiceState pdata)
+    putTMVar (peerWaitingRefs pdata) . (++ wrefs) =<<
+        takeTMVar (peerWaitingRefs pdata)
+    writeTVar (peerData source) pdata
+
+    modifyTVar' (serverPeers (peerServer source)) $ filter (/= source)
+
 
 -- | Get current main address of the peer (used to send new packets).
 getPeerAddress :: MonadIO m => Peer -> m PeerAddress
@@ -938,9 +972,12 @@ handlePacket conn identity secure peer chanSvc svcs (TransportHeader headers) ps
 
 
 withPeerIdentity :: MonadIO m => Peer -> (UnifiedIdentity -> ExceptT ErebosError IO ()) -> m ()
-withPeerIdentity peer act = liftIO $ atomically $ readPeerVar peerIdentityVar peer >>= \case
-    PeerIdentityUnknown tvar -> modifyTVar' tvar (act:)
-    PeerIdentityRef _ tvar -> modifyTVar' tvar (act:)
+withPeerIdentity peer act = liftIO $ atomically $ withPeerIdentitySTM peer act
+
+withPeerIdentitySTM :: Peer -> (UnifiedIdentity -> ExceptT ErebosError IO ()) -> STM ()
+withPeerIdentitySTM peer act = readPeerVar peerIdentityVar peer >>= \case
+    PeerIdentityUnknown tvar -> modifyTVar' tvar (act :)
+    PeerIdentityRef _ tvar -> modifyTVar' tvar (act :)
     PeerIdentityFull idt -> writeTQueue (serverIOActions $ peerServer peer) (act idt)
 
 
@@ -1001,7 +1038,7 @@ handleChannelAccept identity accref = do
 
 
 finalizedChannel :: Peer -> Connection PeerAddress -> Channel -> UnifiedIdentity -> STM ()
-finalizedChannel peer@Peer {..} conn ch self = do
+finalizedChannel peer@Peer { peerServer_ = Server {..} } conn ch self = do
     connGetChannel conn >>= \case
         ChannelEstablished ch' | chKey ch' == chKey ch -> do
             -- previously accepted channel
@@ -1011,16 +1048,16 @@ finalizedChannel peer@Peer {..} conn ch self = do
             connSetChannel conn $ ChannelEstablished ch
 
             -- Identity update
-            writeTQueue (serverIOActions peerServer_) $ liftIO $ atomically $ do
+            writeTQueue serverIOActions $ liftIO $ atomically $ do
                 let selfRef = refDigest $ storedRef $ idExtData $ self
                     updateRefs = selfRef : map (refDigest . storedRef) (idUpdates self)
                     ackedBy = concat [[ Acknowledged r, Rejected r, DataRequest r ] | r <- updateRefs ]
                 sendToConnS conn ackedBy $ flip TransportPacket [] $ TransportHeader $ map AnnounceUpdate updateRefs
 
             -- Notify services about new peer
-            readPeerVar peerIdentityVar peer >>= \case
-                PeerIdentityFull _ -> notifyServicesOfPeer True peer
-                _ -> return ()
+            withPeerIdentitySTM peer $ \_ -> do
+                liftIO $ atomically $ do
+                    notifyServicesOfPeer True peer
 
 
 handleIdentityAnnounce :: UnifiedIdentity -> Peer -> Ref -> WaitingRefCallback
@@ -1028,8 +1065,20 @@ handleIdentityAnnounce self peer ref = liftIO $ atomically $ do
     let validateAndUpdate upds act = case validateIdentity $ wrappedLoad ref of
             Just pid' -> do
                 let pid = fromMaybe pid' $ toUnifiedIdentity (updateIdentity upds pid')
-                writePeerVar peerIdentityVar peer $ PeerIdentityFull pid
-                writeTChan (serverChanPeer $ peerServer peer) peer
+                let hasSameIdentity p
+                        | peerData p == peerData peer =
+                            return False
+                        | otherwise = do
+                            readPeerVar peerIdentityVar p >>= return . \case
+                                PeerIdentityFull ppid -> ppid `sameIdentity` pid
+                                _ -> False
+                ps <- readTVar (serverPeers (peerServer peer))
+                findM hasSameIdentity ps >>= \case
+                    Just peer' -> do
+                        mergePeerWith peer' peer
+                    Nothing -> do
+                        writePeerVar peerIdentityVar peer $ PeerIdentityFull pid
+                        writeTChan (serverChanPeer $ peerServer peer) peer
                 act pid
                 readPeerVar peerState peer >>= \case
                     PeerConnected c cs _ -> forM_ (c : cs) $ \conn -> do
