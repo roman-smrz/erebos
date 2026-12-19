@@ -103,6 +103,7 @@ announceIntervalSeconds = 60
 
 data Server = Server
     { serverStorage :: Storage
+    , serverTempStorage :: Storage
     , serverOptions :: ServerOptions
     , serverOrigHead :: Head LocalState
     , serverCurrentHead :: MVar (Head LocalState)
@@ -162,7 +163,6 @@ servicePacketTracer = ServicePacketTracer
 
 data Peer = Peer
     { peerServer_ :: Server
-    , peerStorage_ :: Storage
     , peerData :: TVar PeerData
     }
 
@@ -216,7 +216,7 @@ peerServer :: Peer -> Server
 peerServer = peerServer_
 
 peerStorage :: Peer -> Storage
-peerStorage = peerStorage_
+peerStorage = serverTempStorage . peerServer
 
 getPeerChannel :: Peer -> STM ChannelState
 getPeerChannel peer =
@@ -356,6 +356,7 @@ forkServerThreadForever server label act = do
 startServer :: ServerOptions -> Head LocalState -> (String -> IO ()) -> [SomeService] -> IO Server
 startServer serverOptions serverOrigHead logd' serverServices = do
     let serverStorage = headStorage serverOrigHead
+    serverTempStorage <- deriveEphemeralStorage serverStorage
     serverCurrentHead <- newMVar serverOrigHead
     serverIdentity_ <- newMVar $ headLocalIdentity serverOrigHead
     serverThreads <- newMVar []
@@ -1077,7 +1078,6 @@ mkPeer :: Server -> PeerAddress -> [ PeerAddress ] -> STM Peer
 mkPeer peerServer_ paddr paddrs = do
     peerState <- newTVar (PeerInit paddr paddrs [])
     peerIdentityVar <- newTVar . PeerIdentityUnknown =<< newTVar []
-    peerStorage_ <- unsafeIOToSTM $ deriveEphemeralStorage $ serverStorage peerServer_
     peerServiceState <- newTMVar M.empty
     peerWaitingRefs <- newTMVar []
     peerData <- newTVar PeerData {..}
