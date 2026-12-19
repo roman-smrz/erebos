@@ -1,5 +1,5 @@
 module Erebos.Network.Channel (
-    Channel,
+    Channel(chKey),
     ChannelRequest, ChannelRequestData(..),
     ChannelAccept, ChannelAcceptData(..),
 
@@ -30,7 +30,7 @@ import Erebos.PubKey
 import Erebos.Storable
 
 data Channel = Channel
-    { chPeers :: [Stored (Signed IdentityData)]
+    { chPeers :: [ Stored (Signed IdentityData) ]
     , chKey :: ScrubbedBytes
     , chNonceFixedOur :: ByteString
     , chNonceFixedPeer :: ByteString
@@ -41,7 +41,7 @@ data Channel = Channel
 type ChannelRequest = Signed ChannelRequestData
 
 data ChannelRequestData = ChannelRequest
-    { crPeers :: [Stored (Signed IdentityData)]
+    { crPeers :: [ Stored (Signed IdentityData) ]
     , crKey :: Stored PublicKexKey
     }
     deriving (Show)

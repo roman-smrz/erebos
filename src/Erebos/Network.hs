@@ -996,7 +996,7 @@ handleChannelAccept identity accref = do
                     ch <- acceptedChannel identity upid (wrappedLoad acc)
                         `onErrorInternal` liftIO (atomically $ dropPeerAddressFrom peer (connAddress conn) [])
                     liftIO $ atomically $ do
-                        sendToConnS conn [] $ TransportPacket (TransportHeader [Acknowledged $ refDigest accref]) []
+                        sendToConnS conn [] $ TransportPacket (TransportHeader [ Acknowledged $ refDigest accref ]) []
                         finalizedChannel peer conn ch identity
 
                 Left dgst -> throwOtherError $ "missing accept data " ++ BC.unpack (showRefDigest dgst)
@@ -1004,19 +1004,25 @@ handleChannelAccept identity accref = do
 
 finalizedChannel :: Peer -> Connection PeerAddress -> Channel -> UnifiedIdentity -> STM ()
 finalizedChannel peer@Peer {..} conn ch self = do
-    connSetChannel conn $ ChannelEstablished ch
+    connGetChannel conn >>= \case
+        ChannelEstablished ch' | chKey ch' == chKey ch -> do
+            -- previously accepted channel
+            return ()
 
-    -- Identity update
-    writeTQueue (serverIOActions peerServer_) $ liftIO $ atomically $ do
-        let selfRef = refDigest $ storedRef $ idExtData $ self
-            updateRefs = selfRef : map (refDigest . storedRef) (idUpdates self)
-            ackedBy = concat [[ Acknowledged r, Rejected r, DataRequest r ] | r <- updateRefs ]
-        sendToConnS conn ackedBy $ flip TransportPacket [] $ TransportHeader $ map AnnounceUpdate updateRefs
+        _ -> do
+            connSetChannel conn $ ChannelEstablished ch
 
-    -- Notify services about new peer
-    readPeerVar peerIdentityVar peer >>= \case
-        PeerIdentityFull _ -> notifyServicesOfPeer True peer
-        _ -> return ()
+            -- Identity update
+            writeTQueue (serverIOActions peerServer_) $ liftIO $ atomically $ do
+                let selfRef = refDigest $ storedRef $ idExtData $ self
+                    updateRefs = selfRef : map (refDigest . storedRef) (idUpdates self)
+                    ackedBy = concat [[ Acknowledged r, Rejected r, DataRequest r ] | r <- updateRefs ]
+                sendToConnS conn ackedBy $ flip TransportPacket [] $ TransportHeader $ map AnnounceUpdate updateRefs
+
+            -- Notify services about new peer
+            readPeerVar peerIdentityVar peer >>= \case
+                PeerIdentityFull _ -> notifyServicesOfPeer True peer
+                _ -> return ()
 
 
 handleIdentityAnnounce :: UnifiedIdentity -> Peer -> Ref -> WaitingRefCallback
