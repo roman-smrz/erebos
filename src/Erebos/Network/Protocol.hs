@@ -390,9 +390,9 @@ connAddWriteStream conn@Connection {..} = do
                 mbReserved = Just reserved
 
             mbch <- atomically (readTVar cChannel) >>= return . \case
-                ChannelEstablished ch -> Just ch
-                ChannelOurAccept _ ch -> Just ch
-                _                     -> Nothing
+                ChannelEstablished _ ch -> Just ch
+                ChannelOurAccept   _ ch -> Just ch
+                _                       -> Nothing
 
             mbs <- case mbch of
                 Just ch -> do
@@ -538,15 +538,16 @@ wrDigest :: WaitingRef -> RefDigest
 wrDigest = wrefDigest
 
 
-data ChannelState = ChannelNone
-                  | ChannelCookieWait -- sent initiation, waiting for response
-                  | ChannelCookieReceived -- received cookie, but no cookie echo yet
-                  | ChannelCookieConfirmed -- received cookie echo, no need to send from our side
-                  | ChannelOurRequest (Stored ChannelRequest)
-                  | ChannelPeerRequest WaitingRef
-                  | ChannelOurAccept (Stored ChannelAccept) Channel
-                  | ChannelEstablished Channel
-                  | ChannelClosed
+data ChannelState
+    = ChannelNone
+    | ChannelCookieWait -- sent initiation, waiting for response
+    | ChannelCookieReceived -- received cookie, but no cookie echo yet
+    | ChannelCookieConfirmed -- received cookie echo, no need to send from our side
+    | ChannelOurRequest (Stored ChannelRequest)
+    | ChannelPeerRequest (Maybe (Stored ChannelRequest)) WaitingRef
+    | ChannelOurAccept (Stored ChannelAccept) Channel
+    | ChannelEstablished (Maybe RefDigest) Channel
+    | ChannelClosed
 
 data ReservedToSend = ReservedToSend
     { rsAckedBy :: Maybe (TransportHeaderItem -> Bool)
@@ -676,9 +677,9 @@ processIncoming gs@GlobalState {..} = do
     mbch <- case mbconn of
         Nothing -> return Nothing
         Just conn -> readTVar (cChannel conn) >>= return . \case
-            ChannelEstablished ch -> Just ch
-            ChannelOurAccept _ ch -> Just ch
-            _                     -> Nothing
+            ChannelEstablished _ ch -> Just ch
+            ChannelOurAccept   _ ch -> Just ch
+            _                       -> Nothing
 
     return $ do
         let deserialize = liftEither . runExcept . deserializeObjects gStorage . BL.fromStrict
@@ -966,8 +967,8 @@ processOutgoing gs@GlobalState {..} = do
         sendNextPacket conn@Connection {..} = do
             channel <- readTVar cChannel
             let mbch = case channel of
-                    ChannelEstablished ch -> Just ch
-                    _                     -> Nothing
+                    ChannelEstablished _ ch -> Just ch
+                    _                       -> Nothing
 
             let checkOutstanding
                     | isJust mbch = do
